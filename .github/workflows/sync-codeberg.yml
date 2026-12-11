@@ -1,4 +1,5 @@
-# Mirrors Codeberg's main branch (the official Lada repository) into the codeberg-main branch of this fork.
+# Mirrors Codeberg's main branch (the official Lada repository) into the codeberg-main branch of this fork,
+# and copies new upstream version tags.
 # Only codeberg-main is updated: main, which holds this fork's changes, is never touched.
 # Merging upstream changes into main is done by hand.
 name: Sync codeberg-main
@@ -27,13 +28,22 @@ jobs:
         run: |
           set -euo pipefail
           git init -q sync && cd sync
-          git fetch -q --no-tags https://codeberg.org/ladaapp/lada.git main
+          git fetch -q --tags https://codeberg.org/ladaapp/lada.git main
           new=$(git rev-parse FETCH_HEAD)
           old=$(git ls-remote "https://github.com/$REPO.git" refs/heads/codeberg-main | cut -f1)
+          target="https://x-access-token:${TOKEN}@github.com/${REPO}.git"
           if [ "$new" = "$old" ]; then
             echo "codeberg-main is up to date ($new)"
-            exit 0
+          else
+            # Plain push (no force): if upstream ever rewrites its history this fails visibly instead of overwriting.
+            git push "$target" "FETCH_HEAD:refs/heads/codeberg-main"
+            echo "codeberg-main updated: ${old:-none} -> $new" >> "$GITHUB_STEP_SUMMARY"
           fi
-          # Plain push (no force): if upstream ever rewrites its history this fails visibly instead of overwriting.
-          git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" "FETCH_HEAD:refs/heads/codeberg-main"
-          echo "codeberg-main updated: ${old:-none} -> $new" >> "$GITHUB_STEP_SUMMARY"
+          # Upstream version tags (v*). Existing tags are never overwritten.
+          existing=$(git ls-remote --tags "https://github.com/$REPO.git" | sed 's#.*refs/tags/##; s#\^{}##' | sort -u)
+          for tag in $(git tag -l 'v*'); do
+            if ! grep -qx "$tag" <<< "$existing"; then
+              git push "$target" "refs/tags/$tag"
+              echo "tag added: $tag" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
