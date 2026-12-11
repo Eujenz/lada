@@ -17,7 +17,7 @@ from lada.utils.threading_utils import EOF_MARKER, STOP_MARKER, StopMarker, EofM
 from lada.utils import image_utils, video_utils, threading_utils, mask_utils, ImageTensor, Image
 from lada.utils import visualization_utils
 from lada.restorationpipeline.mosaic_detector import MosaicDetector
-from lada.restorationpipeline.mosaic_detector import Clip
+from lada.restorationpipeline.mosaic_detector import Clip, get_detection_report_lag
 from lada.models.yolo.yolo11_segmentation_model import Yolo11SegmentationModel
 
 logger = logging.getLogger(__name__)
@@ -61,7 +61,7 @@ class FrameRestorer:
         # The detector must be able to run up to max_clip_length frames ahead of the frame restorer, otherwise the
         # restorer would wait for a clip the detector can't finish -> keep a margin above that.
         # Frames that are part of a scene are referenced by the scene anyway, so this mostly adds memory on stretches without mosaics.
-        max_frames_in_frame_detection_queue = self.max_clip_length + 16
+        max_frames_in_frame_detection_queue = self.max_clip_length + 2 * get_detection_report_lag() + 16
         self.frame_detection_queue = PipelineQueue(name="frame_detection_queue", maxsize=max_frames_in_frame_detection_queue)
 
         self.mosaic_detector = MosaicDetector(self.mosaic_detection_model, self.video_meta_data,
@@ -234,7 +234,7 @@ class FrameRestorer:
             blend = _blend_cpu if is_cpu_input else _blend_gpu
 
         for buffered_clip in [c for c in restored_clips if c.frame_start == frame_num]:
-            clip_img, clip_mask, orig_clip_box, orig_crop_shape, pad_after_resize = buffered_clip.pop()
+            clip_img, clip_mask, orig_clip_box, orig_crop_shape, pad_after_resize, blend_weight = buffered_clip.pop()
             if blend_on_device:
                 clip_img = clip_img.to(device=self.device)
                 clip_mask = clip_mask.to(device=self.device)
@@ -246,6 +246,9 @@ class FrameRestorer:
             clip_img = image_utils.resize(clip_img, orig_crop_shape[:2])
             clip_mask = image_utils.resize(clip_mask, orig_crop_shape[:2],interpolation=cv2.INTER_NEAREST)
             blend_mask = mask_utils.create_blend_mask(clip_mask.to(device=self.device).float()).to(device=clip_img.device, dtype=target_dtype)
+            if blend_weight < 1.0:
+                # frame is shared with the previous clip of the same scene (already pasted): cross-fade into this clip
+                blend_mask = blend_mask * blend_weight
 
             blend(blend_mask, clip_img, orig_clip_box)
 

@@ -6,7 +6,10 @@ import os
 import time
 from typing import List, Tuple, Callable
 
+import collections
+
 import cv2
+import numpy as np
 import torch
 
 from lada import LOG_LEVEL
@@ -29,6 +32,55 @@ def _detector_queue_size():
     except ValueError:
         return 8
 
+def _env_number(name, default, cast=int, minimum=0):
+    try:
+        return max(minimum, cast(os.environ.get(name, default)))
+    except ValueError:
+        return cast(default)
+
+def get_clip_overlap() -> int:
+    """Frames shared by consecutive clips of one long scene; cross-faded on paste-back instead of a hard cut."""
+    return _env_number("LADA_CLIP_OVERLAP", "8")
+
+def get_max_detection_gap() -> int:
+    """Up to this many consecutive frames without detection inside a scene are filled by interpolation."""
+    return _env_number("LADA_MAX_DETECTION_GAP", "4")
+
+def get_box_smoothing_sigma() -> float:
+    """Sigma (in frames) of the zero-phase Gaussian used to smooth crop boxes within a clip. 0 disables."""
+    return _env_number("LADA_BOX_SMOOTH_SIGMA", "12", cast=float)
+
+def get_detection_report_lag() -> int:
+    """Frames are reported to the frame restorer this many frames late, so gap filling and clip overlap can still add
+    them to a scene."""
+    return max(get_clip_overlap(), get_max_detection_gap())
+
+def smooth_boxes(boxes: list[Box], sigma: float, img_shape) -> list[Box]:
+    """Zero-phase Gaussian smoothing of a box track. A constant per-side margin (the largest amount any original box
+    sticks out of its smoothed box) is added, so every smoothed box still contains its original box."""
+    if sigma <= 0 or len(boxes) < 3:
+        return boxes
+    arr = np.asarray(boxes, dtype=np.float64)  # (T, 4) t, l, b, r
+    radius = max(1, int(round(3 * sigma)))
+    x = np.arange(-radius, radius + 1)
+    kernel = np.exp(-x ** 2 / (2 * sigma ** 2))
+    kernel /= kernel.sum()
+    padded = np.pad(arr, ((radius, radius), (0, 0)), mode='edge')
+    smoothed = np.stack([np.convolve(padded[:, j], kernel, mode='valid') for j in range(4)], axis=1)
+    margin_t = max(0.0, float(np.max(smoothed[:, 0] - arr[:, 0])))
+    margin_l = max(0.0, float(np.max(smoothed[:, 1] - arr[:, 1])))
+    margin_b = max(0.0, float(np.max(arr[:, 2] - smoothed[:, 2])))
+    margin_r = max(0.0, float(np.max(arr[:, 3] - smoothed[:, 3])))
+    h, w = img_shape[:2]
+    result = []
+    for st, sl, sb, sr in smoothed:
+        t = max(0, int(np.floor(st - margin_t)))
+        l = max(0, int(np.floor(sl - margin_l)))
+        b = min(h - 1, int(np.ceil(sb + margin_b)))
+        r = min(w - 1, int(np.ceil(sr + margin_r)))
+        result.append((t, l, b, r))
+    return result
+
 class Scene:
     def __init__(self, file_path: str, video_meta_data: VideoMetadata):
         self.file_path = file_path
@@ -39,6 +91,8 @@ class Scene:
         self.frame_start: int | None = None
         self.frame_end: int | None = None
         self._index: int = 0
+        # number of leading frames shared with the previous clip of the same scene (cross-faded on paste-back)
+        self.fade_in: int = 0
 
     def __len__(self):
         return len(self.frames)
@@ -99,10 +153,16 @@ class Clip:
         self.crop_shapes: List[Tuple[int, int]] = []
         self.pad_after_resizes: List[Pad] = []
         self._index: int = 0
+        # paste-back weight per frame: ramps up over the frames overlapping the previous clip of the same scene
+        fade_in = min(scene.fade_in, len(scene))
+        self.blend_weights: List[float] = [(i + 1) / (fade_in + 1) if i < fade_in else 1.0 for i in range(len(scene))]
+
+        # smooth crop boxes over time so the crop window (and therefore the restoration input) doesn't jitter
+        scene_boxes = smooth_boxes(scene.boxes, get_box_smoothing_sigma(), scene.frames[0].shape) if len(scene) > 0 else scene.boxes
 
         # crop scene
         for i in range(len(scene)):
-            img, mask, box = scene.frames[i], scene.masks[i], scene.boxes[i]
+            img, mask, box = scene.frames[i], scene.masks[i], scene_boxes[i]
             cropped_img, cropped_mask, cropped_box, _ = crop_to_box_v3(box, img, mask, (size, size), max_box_expansion_factor=1., border_size=0.06)
             self.frames.append(cropped_img)
             self.masks.append(cropped_mask)
@@ -149,7 +209,7 @@ class Clip:
             self.frame_start = None
             self.frame_end = None
 
-        return self.frames.pop(0), self.masks.pop(0), self.boxes.pop(0), self.crop_shapes.pop(0), self.pad_after_resizes.pop(0)
+        return self.frames.pop(0), self.masks.pop(0), self.boxes.pop(0), self.crop_shapes.pop(0), self.pad_after_resizes.pop(0), self.blend_weights.pop(0)
 
     def __len__(self):
         return len(self.frames)
@@ -191,6 +251,15 @@ class MosaicDetector:
         self.inference_thread: PipelineThread | None = None
         self.stop_requested = False
         self.batch_size = batch_size
+        self.clip_overlap = min(get_clip_overlap(), max_clip_length // 2)
+        self.max_detection_gap = get_max_detection_gap()
+        self.report_lag = max(self.clip_overlap, self.max_detection_gap)
+        # frame_num -> number of clips that will contain this frame (a frame can be in two clips when they overlap)
+        self.frame_clip_counts: collections.Counter[int] = collections.Counter()
+
+    def _add_frame_to_scene(self, scene: Scene, frame_num: int, img: ImageTensor, mask: MaskTensor, box: Box):
+        scene.add_frame(frame_num, img, mask, box)
+        self.frame_clip_counts[frame_num] += 1
 
     def start(self, start_ns):
         assert self.frame_feeder_queue.empty()
@@ -253,8 +322,18 @@ class MosaicDetector:
 
     def _create_clips_for_completed_scenes(self, scenes, frame_num, eof) -> StopMarker | None:
         completed_scenes = []
+        continuation_scenes = []
         for current_scene in scenes:
-            if (current_scene.frame_end < frame_num or len(current_scene) >= self.max_clip_length or eof) and current_scene not in completed_scenes:
+            # a scene stays open for up to max_detection_gap frames without detection (the gap may still get filled)
+            if (current_scene.frame_end < frame_num - self.max_detection_gap or len(current_scene) >= self.max_clip_length or eof) and current_scene not in completed_scenes:
+                if not eof and len(current_scene) >= self.max_clip_length and self.clip_overlap > 0:
+                    # scene goes on: the next clip starts with the last frames of this one, cross-faded on paste-back
+                    continuation = Scene(current_scene.file_path, current_scene.video_meta_data)
+                    first = len(current_scene) - self.clip_overlap
+                    for i in range(first, len(current_scene)):
+                        self._add_frame_to_scene(continuation, current_scene.frame_start + i, current_scene.frames[i], current_scene.masks[i], current_scene.boxes[i])
+                    continuation.fade_in = self.clip_overlap
+                    continuation_scenes.append(continuation)
                 completed_scenes.append(current_scene)
                 other_scenes = [other for other in scenes if other != current_scene]
                 for other_scene in other_scenes:
@@ -270,9 +349,20 @@ class MosaicDetector:
             #print(f"frame {frame_num}, yielding clip starting {clip.frame_start}, ending {clip.frame_end}, all scene starts: {[s.frame_start for s in scenes]}, completed scenes: {[s.frame_start for s in completed_scenes]}")
             scenes.remove(completed_scene)
             self.clip_counter += 1
+        scenes.extend(continuation_scenes)
         return None
 
-    def _create_or_append_scenes_based_on_prediction_result(self, results: UltralyticsResults, scenes: list[Scene], frame_num):
+    def _fill_detection_gap(self, scene: Scene, frame_num: int, box: Box, pending_frames: dict[int, ImageTensor]):
+        """Scene had no detection for the frames between its last frame and frame_num: add them with boxes linearly
+        interpolated between both known boxes and the last known mask, instead of letting the mosaic flash back in."""
+        gap_start, last_box, last_mask = scene.frame_end + 1, scene.boxes[-1], scene.masks[-1]
+        gap_length = frame_num - gap_start
+        for j, missing_frame_num in enumerate(range(gap_start, frame_num)):
+            a = (j + 1) / (gap_length + 1)
+            interpolated_box = tuple(int(round((1 - a) * p + a * q)) for p, q in zip(last_box, box))
+            self._add_frame_to_scene(scene, missing_frame_num, pending_frames[missing_frame_num], last_mask, interpolated_box)
+
+    def _create_or_append_scenes_based_on_prediction_result(self, results: UltralyticsResults, scenes: list[Scene], frame_num, pending_frames: dict[int, ImageTensor]):
         for i in range(len(results.boxes)):
             mask = convert_yolo_mask_tensor(results.masks[i], results.orig_shape).to(device=results.orig_img.device)
             box = convert_yolo_box(results.boxes[i], results.orig_shape)
@@ -285,12 +375,26 @@ class MosaicDetector:
                         current_scene.merge_mask_box(mask, box)
                     else:
                         current_scene = scene
-                        current_scene.add_frame(frame_num, results.orig_img, mask, box)
+                        if current_scene.frame_end < frame_num - 1:
+                            self._fill_detection_gap(current_scene, frame_num, box, pending_frames)
+                        self._add_frame_to_scene(current_scene, frame_num, results.orig_img, mask, box)
                     break
             if current_scene is None:
                 current_scene = Scene(self.video_meta_data.video_file, self.video_meta_data)
                 scenes.append(current_scene)
-                current_scene.add_frame(frame_num, results.orig_img, mask, box)
+                self._add_frame_to_scene(current_scene, frame_num, results.orig_img, mask, box)
+
+    def _report_frames(self, pending: collections.deque, up_to_frame_num: int | None) -> StopMarker | None:
+        """Hands frames (with the number of clips they are part of) to the frame restorer, oldest first.
+        up_to_frame_num=None reports everything."""
+        while pending and (up_to_frame_num is None or pending[0][0] <= up_to_frame_num):
+            pending_frame_num, frame, frame_pts = pending.popleft()
+            num_clips_containing_frame = self.frame_clip_counts.pop(pending_frame_num, 0)
+            self.frame_detection_queue.put((pending_frame_num, num_clips_containing_frame, frame, frame_pts))
+            if self.stop_requested:
+                logger.debug("frame detector worker: frame_detection_queue producer unblocked")
+                return STOP_MARKER
+        return None
 
     def _frame_feeder_worker(self):
         logger.debug("frame feeder: started")
@@ -359,6 +463,8 @@ class MosaicDetector:
     def _frame_detector_worker(self):
         logger.debug("frame detector worker: started")
         scenes: list[Scene] = []
+        pending: collections.deque[tuple[int, ImageTensor, int]] = collections.deque()
+        self.frame_clip_counts.clear()
         frame_num = self.start_frame
         eof = False
         while not (eof or self.stop_requested):
@@ -368,7 +474,11 @@ class MosaicDetector:
                 break
             eof = inference_data is EOF_MARKER
             if eof:
-                self._create_clips_for_completed_scenes(scenes, frame_num, eof=True)
+                # no frames will be added to scenes anymore, so clip counts of all pending frames are final
+                if self._report_frames(pending, None) is STOP_MARKER:
+                    break
+                if self._create_clips_for_completed_scenes(scenes, frame_num, eof=True) is STOP_MARKER:
+                    break
                 self.frame_detection_queue.put(EOF_MARKER)
                 if self.stop_requested:
                     logger.debug("frame detector worker: frame_detection_queue producer unblocked")
@@ -382,12 +492,12 @@ class MosaicDetector:
                 assert frame_num == _frame_num, "frame detector worker out of sync with frame reader"
                 assert len(preprocessed_frames) == len(batch_prediction_results) == len(frames)
                 for i, results in enumerate(batch_prediction_results):
-                    self._create_or_append_scenes_based_on_prediction_result(results, scenes, frame_num)
-                    num_scenes_containing_frame = len([scene for scene in scenes if scene.frame_start <= frame_num <= scene.frame_end])
-                    # Hand the already decoded frame to the frame restorer so it doesn't need to decode the video a second time
-                    self.frame_detection_queue.put((frame_num, num_scenes_containing_frame, frames[i], frames_pts[i]))
-                    if self.stop_requested:
-                        logger.debug("frame detector worker: frame_detection_queue producer unblocked")
+                    # The already decoded frame is handed to the frame restorer (no second decode), but only report_lag
+                    # frames later: until then gap filling / clip overlap may still add it to a scene.
+                    pending.append((frame_num, frames[i], frames_pts[i]))
+                    pending_frames = {num: frame for num, frame, _ in pending}
+                    self._create_or_append_scenes_based_on_prediction_result(results, scenes, frame_num, pending_frames)
+                    if self._report_frames(pending, frame_num - self.report_lag) is STOP_MARKER:
                         break
                     queue_marker = self._create_clips_for_completed_scenes(scenes, frame_num, eof=False)
                     if queue_marker is STOP_MARKER:
