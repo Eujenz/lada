@@ -154,6 +154,10 @@ def process_video_file(input_path: str, output_path: str, temp_dir_path: str, de
 def main():
     argparser = setup_argparser()
     args = argparser.parse_args()
+    cpu_threads = video_utils.get_cpu_thread_limit()
+    if cpu_threads:
+        torch.set_num_threads(cpu_threads)
+        torch.set_num_interop_threads(max(1, min(2, cpu_threads)))
     if args.version:
         print("Lada: ", VERSION)
         sys.exit(0)

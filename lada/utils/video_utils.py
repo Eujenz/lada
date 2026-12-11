@@ -69,6 +69,15 @@ def pad_to_compatible_size_for_video_codecs(imgs):
     else:
         return [np.pad(img, ((0, pad_h), (0, pad_w), (0,0))).astype(np.uint8) for img in imgs]
 
+def get_cpu_thread_limit() -> int | None:
+    """LADA_CPU_THREADS caps the CPU threads used for decoding and torch CPU ops (unset/0 = no cap).
+    Leaving cores free keeps the rest of the system (input, Bluetooth, desktop) responsive."""
+    try:
+        value = int(os.environ.get("LADA_CPU_THREADS", "0"))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
 @contextmanager
 def VideoReaderOpenCV(*args, **kwargs):
     cap = cv2.VideoCapture(*args, **kwargs)
@@ -102,6 +111,9 @@ class VideoReader:
         av.logging.restore_default_callback()
         av.logging.set_libav_level(av.logging.ERROR)
         self.container.streams.video[0].thread_type = 'AUTO'
+        cpu_threads = get_cpu_thread_limit()
+        if cpu_threads:
+            self.container.streams.video[0].thread_count = cpu_threads
 
         # Fault-tolerant frame decoding with frame duplication for corrupted frames
         # This approach mimics how ffmpeg CLI handles corrupted frames by duplicating the last good frame
