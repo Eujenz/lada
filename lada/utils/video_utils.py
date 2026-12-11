@@ -490,12 +490,31 @@ class VideoWriter:
             pts_to_assign = heapq.heappop(self.pts_heap)
             self.pts_set.remove(pts_to_assign)
 
-            out_frame = av.VideoFrame.from_ndarray(frame_to_encode, format='rgb24')
+            frame_to_encode, frame_format = frame_to_encode
+            out_frame = av.VideoFrame.from_ndarray(frame_to_encode, format=frame_format)
             out_frame.pts = pts_to_assign
             out_packet = self.video_stream.encode(out_frame)
             if out_packet:
                 self.output_container.mux(out_packet)
 
+
+    def _to_encoder_format(self, frame, is_bgr: bool):
+        """Converts an HxWx3 BGR/RGB frame to the encoder's YUV layout with OpenCV (SIMD, multi-threaded).
+        Letting PyAV convert rgb24 frames uses single-threaded swscale: ~26 ms per 4K frame vs ~13 ms here.
+        Returns (array, PyAV format)."""
+        h, w = frame.shape[:2]
+        target = self.video_stream.codec_context.pix_fmt
+        if h % 2 or w % 2 or target not in ('nv12', 'yuv420p') or os.environ.get("LADA_FAST_YUV", "1") == "0":
+            return (cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) if is_bgr else frame), 'rgb24'
+        i420 = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420 if is_bgr else cv2.COLOR_RGB2YUV_I420)
+        if target == 'yuv420p':
+            return i420, 'yuv420p'
+        nv12 = np.empty_like(i420)
+        nv12[:h] = i420[:h]
+        uv = nv12[h:].reshape(h // 2, w // 2, 2)
+        uv[..., 0] = i420[h:h + h // 4].reshape(h // 2, w // 2)
+        uv[..., 1] = i420[h + h // 4:].reshape(h // 2, w // 2)
+        return nv12, 'nv12'
 
     def write(self, frame, frame_pts=None, bgr2rgb=False):
         # We add the frame and its pts given by PyAV (FFmpeg) to a FIFO queue and a min heap, respectively.
@@ -508,8 +527,7 @@ class VideoWriter:
         # See https://codeberg.org/ladaapp/lada/pulls/33 for more information/discussion.
         if isinstance(frame, torch.Tensor):
             frame = frame.cpu().numpy()
-        if bgr2rgb:
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        frame = self._to_encoder_format(frame, bgr2rgb)
 
         if frame_pts not in self.pts_set:
             heapq.heappush(self.pts_heap, frame_pts)

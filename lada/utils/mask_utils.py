@@ -87,8 +87,11 @@ def create_blend_mask(crop_mask: torch.Tensor):
     blend = F.pad(inner, (pad_left, pad_right, pad_top, pad_bottom), value=0.0)
     mask4 = (mask > 0)
     blend = torch.maximum(mask4, blend)
-    kernel = torch.tensor(1.0 / (blur_size**2), device=blend.device, dtype=blend.dtype).expand(1, blur_size, blur_size)
-    blend = image_utils.filter2D(blend.unsqueeze(0).unsqueeze(0), kernel).squeeze(0).squeeze(0)
+    # Box blur with reflect padding, same result as image_utils.filter2D with a uniform kernel, but separable
+    # (two 1D passes): the 2D kernel grows with the mosaic size (49x49 for a 960 px region) and made pasting slow.
+    p = blur_size // 2
+    blend = F.pad(blend.unsqueeze(0).unsqueeze(0), (p, p, p, p), mode='reflect')
+    blend = F.avg_pool2d(F.avg_pool2d(blend, (1, blur_size), stride=1), (blur_size, 1), stride=1).squeeze(0).squeeze(0)
     assert blend.shape == mask.shape
     return blend
 

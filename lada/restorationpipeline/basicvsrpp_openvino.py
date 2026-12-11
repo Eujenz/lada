@@ -146,8 +146,13 @@ def ensure_export(model_path: str, config_path: str | None = None) -> str:
     import openvino as ov
     out_dir = export_dir_for(model_path)
     marker = os.path.join(out_dir, f"export_v{EXPORT_VERSION}.ok")
-    if os.path.isfile(marker):
-        return out_dir
+    fingerprint = _weights_fingerprint(model_path, config_path)
+    try:
+        with open(marker, encoding="utf-8") as f:
+            if f.read().strip() == fingerprint:
+                return out_dir
+    except OSError:
+        pass
     logger.info(f"Exporting {os.path.basename(model_path)} to OpenVINO IR (one-time, about a minute)...")
     os.makedirs(out_dir, exist_ok=True)
     from lada.models.basicvsrpp.inference import load_model
@@ -158,8 +163,28 @@ def ensure_export(model_path: str, config_path: str | None = None) -> str:
             ovm = ov.convert_model(module, example_input=args)
             ovm.reshape({inp: ov.PartialShape(list(a.shape)) for inp, a in zip(ovm.inputs, args)})
             ov.save_model(ovm, os.path.join(out_dir, f"{name}.xml"), compress_to_fp16=False)
-    open(marker, "w").close()
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(fingerprint)
     return out_dir
+
+
+def _weights_fingerprint(model_path: str, config_path: str | None) -> str:
+    """Identifies the weights (and config) an export was made from, so replaced weights trigger a new export.
+    Content based (size + hash of the first and last MiB), not mtime: packaging may not preserve timestamps."""
+    import hashlib
+    h = hashlib.sha256()
+    size = os.path.getsize(model_path)
+    with open(model_path, "rb") as f:
+        h.update(f.read(1 << 20))
+        if size > 2 << 20:
+            f.seek(-(1 << 20), os.SEEK_END)
+            h.update(f.read())
+    if isinstance(config_path, str) and os.path.isfile(config_path):
+        with open(config_path, "rb") as f:
+            h.update(f.read())
+    elif config_path:
+        h.update(repr(config_path).encode())
+    return f"{size}:{h.hexdigest()}"
 
 
 class OpenVinoBasicvsrppRestorer:
