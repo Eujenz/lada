@@ -15,6 +15,7 @@
 >
 > Details, measurements and settings: [docs/intel_arc_openvino.md](docs/intel_arc_openvino.md).
 > Developed with AI assistance (Claude) and tested on real hardware.
+> This fork is maintained on a best-effort basis: there is no guarantee of regular updates or replies.
 > If upstream becomes active again, fixes from here will be offered there. This fork is not affiliated with the original authors.
 
 *Lada* is a tool designed to recover pixelated adult videos (JAV). It helps restore the visual quality of such content, making it more enjoyable to watch.
