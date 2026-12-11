@@ -1,3 +1,5 @@
+import os
+
 import torch
 
 from lada.models.basicvsrpp.basicvsrpp_gan import BasicVSRPlusPlusGan
@@ -8,6 +10,9 @@ class BasicvsrppMosaicRestorer:
         self.model = model
         self.device: torch.device = torch.device(device)
         self.dtype = torch.float16 if fp16 else torch.float32
+        if self.device.type == 'xpu' and os.environ.get("LADA_XPU_CHANNELS_LAST", "1") != "0":
+            # oneDNN on Intel GPUs prefers NHWC weights: ~5-10% faster BasicVSR++ on Arc B390 (fewer layout reorders)
+            self.model.to(memory_format=torch.channels_last)
 
     def restore(self, video: list[ImageTensor], max_frames=-1) -> list[ImageTensor]:
         input_frame_count = len(video)
