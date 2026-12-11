@@ -58,6 +58,10 @@ def scale_and_unpad_image(masks, im0_shape):
     pw, ph = (w1 - w0 * g) / 2, (h1 - h0 * g) / 2
     t, l = round(ph - 0.1), round(pw - 0.1)
     b, r = h1 - round(ph + 0.1), w1 - round(pw + 0.1)
+    if masks.device.type == 'cpu' and masks.dtype == torch.uint8 and masks.shape[2] == 1:
+        # Much cheaper than float32 F.interpolate on the CPU (e.g. masks coming from the OpenVINO YOLO backend)
+        y = cv2.resize(np.ascontiguousarray(masks[t:b, l:r, 0].numpy()), (w0, h0), interpolation=cv2.INTER_LINEAR)
+        return torch.from_numpy(y).unsqueeze(-1)
     x = masks[t:b, l:r].permute(2, 0, 1).unsqueeze(0).float()
     y = F.interpolate(x, size=(h0, w0), mode='bilinear', align_corners=False)
     return y.squeeze(0).permute(1, 2, 0).round_().clamp_(0, 255).to(masks.dtype)
@@ -67,7 +71,12 @@ def convert_yolo_mask_tensor(yolo_mask: UltralyticsMasks, img_shape) -> torch.Te
     if mask_img.ndim == 2:
         mask_img = mask_img.unsqueeze(-1)
     mask_img = scale_and_unpad_image(mask_img, img_shape)
-    mask_img = torch.where(mask_img > 127, 255, 0).to(torch.uint8)
+    if mask_img.device.type == 'cpu':
+        # same as the torch.where below, without allocating a full-resolution int64 tensor
+        _, binary = cv2.threshold(np.ascontiguousarray(mask_img[..., 0].numpy()), 127, 255, cv2.THRESH_BINARY)
+        mask_img = torch.from_numpy(binary).unsqueeze(-1)
+    else:
+        mask_img = torch.where(mask_img > 127, 255, 0).to(torch.uint8)
     assert mask_img.ndim == 3 and mask_img.shape[2] == 1
     return mask_img
 

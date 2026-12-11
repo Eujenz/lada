@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Lada Authors
 # SPDX-License-Identifier: AGPL-3.0
 
+import logging
+import os
+
 import numpy as np
 import torch
 from ultralytics import YOLO
@@ -15,6 +18,73 @@ from ultralytics.utils.checks import check_imgsz
 from lada.utils import ImageTensor
 from lada.utils.torch_letterbox import PyTorchLetterBox
 from lada.utils.ultralytics_utils import UltralyticsResults
+
+logger = logging.getLogger(__name__)
+
+
+def _ensure_openvino_export(model_path: str) -> str:
+    """Returns path of the OpenVINO IR (.xml) for the given YOLO .pt weights, exporting it next to the weights on first use."""
+    stem = os.path.splitext(os.path.basename(model_path))[0]
+    export_dir = os.path.join(os.path.dirname(model_path), f"{stem}_openvino_model")
+    xml_path = os.path.join(export_dir, f"{stem}.xml")
+    if not os.path.isfile(xml_path):
+        logger.info(f"Exporting {model_path} to OpenVINO IR (one-time)...")
+        # dynamic input shape: we reshape to the actual letterboxed batch shape when compiling
+        YOLO(model_path).export(format="openvino", dynamic=True, half=True, imgsz=640, batch=4)
+        assert os.path.isfile(xml_path), f"OpenVINO export did not produce {xml_path}"
+    return xml_path
+
+
+class OpenVinoYoloBackend:
+    """Runs the YOLO segmentation network with OpenVINO. Input: uint8 NCHW CPU tensor (letterboxed).
+    Output mimics AutoBackend: [(preds, protos), None] as float32 CPU tensors."""
+
+    def __init__(self, model_path: str, device: str, fp16: bool):
+        import openvino as ov
+        self._ov = ov
+        xml_path = _ensure_openvino_export(model_path)
+        self.core = ov.Core()
+        self.core.set_property({"CACHE_DIR": os.path.join(os.path.dirname(xml_path), "ov_cache")})
+        self.model = self.core.read_model(xml_path)
+        self.device = device.upper()
+        if self.device.split(".")[0] not in [d.split(".")[0] for d in self.core.available_devices]:
+            raise RuntimeError(f"OpenVINO device {self.device} not available, found {self.core.available_devices}")
+        self.config = {"PERFORMANCE_HINT": "LATENCY"}
+        if self.device.startswith("GPU"):
+            self.config["INFERENCE_PRECISION_HINT"] = "f16" if fp16 else "f32"
+        self.batch_size: int | None = None
+        self.requests = {}
+        logger.info(f"YOLO OpenVINO backend on {self.device}: {xml_path}")
+
+    def _request(self, shape: tuple[int, int, int, int]):
+        request = self.requests.get(shape)
+        if request is None:
+            from openvino.preprocess import PrePostProcessor
+            ov = self._ov
+            model = self.model.clone()
+            model.reshape({model.inputs[0]: list(shape)})  # static shape: faster on GPU/required on NPU
+            ppp = PrePostProcessor(model)
+            ppp.input().tensor().set_element_type(ov.Type.u8)
+            ppp.input().preprocess().convert_element_type(ov.Type.f32).scale(255.0)
+            model = ppp.build()
+            request = self.core.compile_model(model, self.device, self.config).create_infer_request()
+            self.requests[shape] = request
+        return request
+
+    def __call__(self, imgs: torch.Tensor):
+        n = imgs.shape[0]
+        if self.batch_size is None:
+            self.batch_size = n
+        x = imgs.numpy()
+        if n < self.batch_size:
+            # pad partial (last) batch instead of compiling another static shape
+            x = np.concatenate([x, np.zeros((self.batch_size - n, *x.shape[1:]), dtype=x.dtype)])
+        request = self._request(tuple(x.shape))
+        request.infer({0: np.ascontiguousarray(x)})
+        preds = torch.from_numpy(np.array(request.get_output_tensor(0).data[:n]))
+        protos = torch.from_numpy(np.array(request.get_output_tensor(1).data[:n]))
+        return [(preds, protos), None]
+
 
 class Yolo11SegmentationModel:
     def __init__(self, model_path: str, device, imgsz=640, fp16=False, **kwargs):
@@ -43,6 +113,17 @@ class Yolo11SegmentationModel:
         self.model.warmup(imgsz=(1, 3, *self.imgsz))
         self.dtype = torch.float16 if fp16 else torch.float32
 
+        # OpenVINO backend for Intel GPUs: default on xpu devices (falls back to PyTorch if unavailable).
+        # LADA_YOLO_BACKEND=torch|openvino overrides, LADA_YOLO_OV_DEVICE=GPU|NPU|CPU selects the OpenVINO device.
+        self.ov_backend: OpenVinoYoloBackend | None = None
+        backend = os.environ.get("LADA_YOLO_BACKEND", "").lower() or ("openvino" if self.device.type == 'xpu' else "torch")
+        if backend == "openvino":
+            try:
+                self.ov_backend = OpenVinoYoloBackend(model_path, os.environ.get("LADA_YOLO_OV_DEVICE", "GPU"), fp16)
+            except Exception as e:
+                logger.warning(f"OpenVINO YOLO backend unavailable, using PyTorch instead: {type(e).__name__}: {e}")
+                self.ov_backend = None
+
     def _preprocess_cpu(self, imgs: list[ImageTensor]) -> torch.Tensor:
         im = np.stack([self.letterbox(image=x.numpy()) for x in imgs])
         im = im.transpose((0, 3, 1, 2))  # BHWC to BCHW, (n, 3, h, w)
@@ -54,6 +135,10 @@ class Yolo11SegmentationModel:
 
     def preprocess(self, imgs: list[ImageTensor]) -> list[torch.Tensor]:
         is_cpu_input = imgs[0].device.type == 'cpu'
+        if self.ov_backend is not None:
+            # OpenVINO takes uint8 NCHW host memory; scaling to [0,1] is part of the compiled model
+            imgs = [x.cpu() for x in imgs] if not is_cpu_input else imgs
+            return self._preprocess_cpu(imgs)
         if is_cpu_input:
             return self._preprocess_cpu(imgs)
         else:
@@ -67,6 +152,10 @@ class Yolo11SegmentationModel:
     def inference_and_postprocess(self, imgs: torch.Tensor, orig_imgs: list[ImageTensor]) -> list[UltralyticsResults]:
 
         with torch.inference_mode():
+            if self.ov_backend is not None:
+                # outputs are CPU tensors, so NMS/mask post-processing runs on the CPU without device sync points;
+                # img is only used for its shape there
+                return self.postprocess(self.ov_backend(imgs), imgs, orig_imgs)
             input = imgs.to(device=self.device).to(dtype=self.dtype).div_(255.0)
             preds = self.inference(input)
             return self.postprocess(preds, input, orig_imgs)
