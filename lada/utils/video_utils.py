@@ -159,16 +159,27 @@ def get_video_meta_data(path: str) -> VideoMetadata:
     value = [int(num) for num in json_video_stream['time_base'].split("/")]
     time_base = Fraction(value[0], value[1])
 
+    duration = json_video_stream.get('duration') or json_video_format.get('duration')
+
     frame_count = json_video_stream.get('nb_frames')
     if not frame_count:
-        # print("frame count ffmpeg", frame_count)
         cap = cv2.VideoCapture(path)
-        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        cap.release()
-        # print("frame count opencv", frame_count)
+        if cap.isOpened():
+            frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            cap.release()
+        else:
+            frame_count = None
+
+    if not frame_count and duration:
+        frame_count = round(float(duration) * fps)
+
+    if not frame_count:
+        raise Exception(f"Unable to determine frame count for video file: {path}")
     frame_count=int(frame_count)
 
     start_pts = json_video_stream.get('start_pts')
+    if duration is None:
+        duration = frame_count / fps if fps else 0
 
     metadata = VideoMetadata(
         video_file=path,
@@ -179,7 +190,7 @@ def get_video_meta_data(path: str) -> VideoMetadata:
         video_fps_exact=fps_exact,
         codec_name=json_video_stream['codec_name'],
         frames_count=frame_count,
-        duration=float(json_video_stream.get('duration', json_video_format['duration'])),
+        duration=float(duration),
         time_base=time_base,
         start_pts=start_pts
     )

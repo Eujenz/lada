@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 
 import logging
+import os
 import textwrap
 import threading
 import time
@@ -22,6 +23,12 @@ from lada.models.yolo.yolo11_segmentation_model import Yolo11SegmentationModel
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=LOG_LEVEL)
 
+def _queue_memory_bytes():
+    try:
+        return max(128, int(os.environ.get("LADA_QUEUE_MEMORY_MB", "512"))) * 1024 * 1024
+    except ValueError:
+        return 512 * 1024 * 1024
+
 class FrameRestorer:
     def __init__(self, device, video_file, max_clip_length, mosaic_restoration_model_name,
                  mosaic_detection_model: Yolo11SegmentationModel, mosaic_restoration_model, preferred_pad_mode,
@@ -39,16 +46,15 @@ class FrameRestorer:
         self.eof = False
         self.stop_requested = False
 
-        # limit queue size to approx 512MB
-        max_frames_in_frame_restoration_queue = (512 * 1024 * 1024) // (self.video_meta_data.video_width * self.video_meta_data.video_height * 3)
+        queue_memory_limit = _queue_memory_bytes()
+
+        max_frames_in_frame_restoration_queue = queue_memory_limit // (self.video_meta_data.video_width * self.video_meta_data.video_height * 3)
         self.frame_restoration_queue = PipelineQueue(name="frame_restoration_queue", maxsize=max_frames_in_frame_restoration_queue)
 
-        # limit queue size to approx 512MB
-        max_clips_in_mosaic_clips_queue = max(1, (512 * 1024 * 1024) // (self.max_clip_length * 256 * 256 * 4)) # 4 = 3 color channels + mask
+        max_clips_in_mosaic_clips_queue = max(1, queue_memory_limit // (self.max_clip_length * 256 * 256 * 4)) # 4 = 3 color channels + mask
         self.mosaic_clip_queue = PipelineQueue(name="mosaic_clip_queue", maxsize=max_clips_in_mosaic_clips_queue)
 
-        # limit queue size to approx 512MB
-        max_clips_in_restored_clips_queue = max(1, (512 * 1024 * 1024) // (self.max_clip_length * 256 * 256 * 4)) # 4 = 3 color channels + mask
+        max_clips_in_restored_clips_queue = max(1, queue_memory_limit // (self.max_clip_length * 256 * 256 * 4)) # 4 = 3 color channels + mask
         self.restored_clip_queue = PipelineQueue(name="restored_clip_queue", maxsize=max_clips_in_restored_clips_queue)
 
         # no queue size limit needed, elements are tiny

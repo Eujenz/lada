@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 
 import logging
+import os
 import time
 from typing import List, Tuple, Callable
 
@@ -21,6 +22,12 @@ from lada.utils.ultralytics_utils import convert_yolo_box, convert_yolo_mask_ten
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=LOG_LEVEL)
+
+def _detector_queue_size():
+    try:
+        return max(1, int(os.environ.get("LADA_DETECTOR_QUEUE_SIZE", "8")))
+    except ValueError:
+        return 8
 
 class Scene:
     def __init__(self, file_path: str, video_meta_data: VideoMetadata):
@@ -175,8 +182,9 @@ class MosaicDetector:
         self.start_frame = 0
         self.frame_detection_queue = frame_detection_queue
         self.mosaic_clip_queue = mosaic_clip_queue
-        self.frame_feeder_queue = PipelineQueue(name="frame_feeder_queue", maxsize=8)
-        self.inference_queue = PipelineQueue(name="frame_feeder_queue", maxsize=8)
+        detector_queue_size = _detector_queue_size()
+        self.frame_feeder_queue = PipelineQueue(name="frame_feeder_queue", maxsize=detector_queue_size)
+        self.inference_queue = PipelineQueue(name="inference_queue", maxsize=detector_queue_size)
         self.error_handler = error_handler
         self.frame_detector_thread: PipelineThread | None = None
         self.frame_feeder_thread: PipelineThread | None = None
