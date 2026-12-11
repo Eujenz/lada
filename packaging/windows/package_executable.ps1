@@ -160,11 +160,24 @@ function Create-EXE {
     $env:LIB = $release_dir + "\lib;" + $env:LIB
     $env:INCLUDE = $release_dir + "\include;" + $release_dir + "\include\cairo;" + $release_dir + "\include\glib-2.0;" + $release_dir + "\include\gobject-introspection-1.0;" + $release_dir + "\lib\glib-2.0\include;" + $env:INCLUDE
 
+    # PyInstaller never bundles System32 runtime DLLs and picks the first other msvcp140.dll / vcruntime140.dll /
+    # ucrtbase.dll found on PATH. Some software (e.g. Amazon Corretto JDK 8) ships outdated ones (msvcp140 14.16);
+    # bundling those makes torch's c10.dll fail to initialize (WinError 1114). Hide such PATH entries during the build.
+    $env:Path = (($env:Path -split ';') | Where-Object {
+        if (-not $_) { return $false }
+        $dll = Join-Path $_ 'msvcp140.dll'
+        if (-not (Test-Path $dll)) { return $true }
+        $v = (Get-Item $dll).VersionInfo
+        $keep = ($v.FileMajorPart -gt 14) -or ($v.FileMajorPart -eq 14 -and $v.FileMinorPart -ge 30)
+        if (-not $keep) { Write-Host "Ignoring PATH entry with outdated MSVC runtime: $_" }
+        return $keep
+    }) -join ';'
+
     $specArgs = @()
     if ($cliOnly) { $specArgs += '--cli-only' }
     $specArgs += "--extra=$extra"
 
-    uv run --no-project pyinstaller --noconfirm ./packaging/windows/lada.spec -- $specArgs
+    uv run --no-project pyinstaller --noconfirm --clean ./packaging/windows/lada.spec -- $specArgs
 
     deactivate
 }

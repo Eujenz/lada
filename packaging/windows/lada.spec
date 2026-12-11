@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 
 import argparse
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_all
 from os.path import join as ospj
 import shutil
 import os
@@ -78,8 +78,38 @@ def get_common_binaries(project_root):
     ]
 
     common_binaries += get_intel_xpu_runtime_libs(project_root)
+    common_binaries += get_openvino_components()[1]
 
     return common_binaries
+
+# OpenVINO (YOLO detection backend on Intel GPUs). PyInstaller has no hook for it: collect modules, plugin DLLs
+# (openvino_intel_gpu_plugin.dll, ...) and plugins.xml explicitly.
+_openvino_components = None
+def get_openvino_components():
+    global _openvino_components
+    if _openvino_components is None:
+        if BUILD_EXTRA != "intel":
+            _openvino_components = ([], [], [])
+        else:
+            try:
+                _openvino_components = collect_all("openvino")
+                print(f"-> [Intel] Collected OpenVINO: {len(_openvino_components[1])} binaries, {len(_openvino_components[0])} data files")
+            except Exception as e:
+                print(f"-> [Intel] OpenVINO not collected: {e}")
+                _openvino_components = ([], [], [])
+    return _openvino_components
+
+def get_openvino_model_datas(project_root):
+    # Ship the exported OpenVINO IR of the detection models so the frozen app doesn't need to export at runtime
+    if BUILD_EXTRA != "intel":
+        return []
+    datas = []
+    for xml in pathlib.Path(project_root, "model_weights").glob("*_openvino_model/*.xml"):
+        for f in xml.parent.iterdir():
+            if f.is_file() and f.suffix in (".xml", ".bin", ".yaml"):
+                datas.append((str(f), str(f.parent.relative_to(project_root))))
+    print(f"-> [Intel] OpenVINO model files: {[d[0] for d in datas]}")
+    return datas
 
 def get_common_datas(project_root: str):
     common_datas = [
@@ -91,6 +121,8 @@ def get_common_datas(project_root: str):
         (ospj(project_root, 'lada/utils/encoding_presets.csv'), 'lada/utils'),
     ]
     common_datas += [(str(p), str(p.relative_to(project_root).parent)) for p in pathlib.Path(ospj(project_root, "lada/locale")).rglob("*.mo")]
+    common_datas += get_openvino_model_datas(project_root)
+    common_datas += get_openvino_components()[0]
     return common_datas
 
 def get_gui_components(project_root_dir: str, common_datas: list, common_binaries: list, common_runtime_hooks: list, common_icon):
@@ -158,7 +190,7 @@ def get_cli_components(project_root_dir: str, common_datas: list, common_binarie
         pathex=[],
         binaries=common_binaries,
         datas=common_datas,
-        hiddenimports=[],
+        hiddenimports=get_openvino_components()[2],
         hookspath=[],
         hooksconfig={},
         runtime_hooks=common_runtime_hooks,
