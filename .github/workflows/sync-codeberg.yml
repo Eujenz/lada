@@ -1,0 +1,39 @@
+# Mirrors Codeberg's main branch (the official Lada repository) into the codeberg-main branch of this fork.
+# Only codeberg-main is updated: main, which holds this fork's changes, is never touched.
+# Merging upstream changes into main is done by hand.
+name: Sync codeberg-main
+
+on:
+  schedule:
+    - cron: "23 3 * * *" # daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-codeberg
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch Codeberg main and update codeberg-main
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git init -q sync && cd sync
+          git fetch -q --no-tags https://codeberg.org/ladaapp/lada.git main
+          new=$(git rev-parse FETCH_HEAD)
+          old=$(git ls-remote "https://github.com/$REPO.git" refs/heads/codeberg-main | cut -f1)
+          if [ "$new" = "$old" ]; then
+            echo "codeberg-main is up to date ($new)"
+            exit 0
+          fi
+          # Plain push (no force): if upstream ever rewrites its history this fails visibly instead of overwriting.
+          git push "https://x-access-token:${TOKEN}@github.com/${REPO}.git" "FETCH_HEAD:refs/heads/codeberg-main"
+          echo "codeberg-main updated: ${old:-none} -> $new" >> "$GITHUB_STEP_SUMMARY"
