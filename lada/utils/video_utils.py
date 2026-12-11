@@ -157,8 +157,16 @@ def get_video_meta_data(path: str) -> VideoMetadata:
     if p.returncode != 0:
         raise Exception(f"error running ffprobe: {err.strip()}. Code: {p.returncode}, cmd: {cmd}")
     json_output = json.loads(out)
+    if not json_output.get("streams"):
+        raise Exception(f"No video stream found in file: {path}")
     json_video_stream = json_output["streams"][0]
     json_video_format = json_output["format"]
+
+    format_name = json_video_format.get('format_name', '')
+    if format_name.endswith('_pipe'):
+        # e.g. png_pipe: some HLS downloaders produce files where every segment starts with a small image,
+        # so ffprobe detects the whole file as a single image instead of a video. Remuxing the stream fixes it.
+        raise Exception(f"File was detected as an image ({format_name}) instead of a video, it may be corrupt or start with embedded image data: {path}")
 
     value = [int(num) for num in json_video_stream['avg_frame_rate'].split("/")]
     # Can be 0/0 for some files for ffprobe isn't able to determine the number of frames nb_frames
@@ -171,23 +179,21 @@ def get_video_meta_data(path: str) -> VideoMetadata:
     value = [int(num) for num in json_video_stream['time_base'].split("/")]
     time_base = Fraction(value[0], value[1])
 
+    # duration can be missing on the stream (e.g. mkv/webm) and on the format (e.g. broken/concatenated files)
     duration = json_video_stream.get('duration') or json_video_format.get('duration')
 
-    frame_count = json_video_stream.get('nb_frames')
-    if not frame_count:
+    frame_count = int(json_video_stream.get('nb_frames') or 0)
+    if frame_count <= 0:
         cap = cv2.VideoCapture(path)
-        if cap.isOpened():
-            frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-            cap.release()
-        else:
-            frame_count = None
+        # OpenCV may return 0 or a garbage (negative) value e.g. for raw elementary streams
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+        cap.release()
 
-    if not frame_count and duration:
+    if frame_count <= 0 and duration:
         frame_count = round(float(duration) * fps)
 
-    if not frame_count:
+    if frame_count <= 0:
         raise Exception(f"Unable to determine frame count for video file: {path}")
-    frame_count=int(frame_count)
 
     start_pts = json_video_stream.get('start_pts')
     if duration is None:
