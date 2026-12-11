@@ -25,9 +25,9 @@ logging.basicConfig(level=LOG_LEVEL)
 
 def _restoration_workers() -> int:
     try:
-        return max(1, int(os.environ.get("LADA_RESTORATION_WORKERS", "2")))
+        return max(1, int(os.environ.get("LADA_RESTORATION_WORKERS", "1")))
     except ValueError:
-        return 2
+        return 1
 
 def _queue_memory_bytes():
     try:
@@ -109,8 +109,10 @@ class FrameRestorer:
             self.stop_requested = False
 
             self.frame_restoration_thread = PipelineThread(name="frame restoration worker", target=self._frame_restoration_worker, error_handler=self._on_worker_thread_error)
-            # Several clip restoration workers when the model supports concurrent inference (OpenVINO): one clip at a
-            # time leaves the iGPU underused (tiny 64x64 feature maps); 2 concurrent clips ~25% more throughput.
+            # Optional extra clip restoration workers (LADA_RESTORATION_WORKERS, default 1) when the model supports
+            # concurrent inference (OpenVINO): 2 concurrent clips gave ~13% at 1080p on Arc B390, BUT on a 73 min video
+            # the GPU failed with CL_OUT_OF_RESOURCES -> UR_RESULT_ERROR_DEVICE_LOST at random points (18%, 76%), in
+            # both zero-copy and copy mode. Off by default until a driver/OpenVINO update makes it stable.
             # Clips may then arrive out of order, which the frame restoration worker tolerates (it waits for all clips
             # starting at the current frame). The last worker to see EOF forwards it.
             models = [self.mosaic_restoration_model]

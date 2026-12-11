@@ -43,13 +43,13 @@ class OpenVinoYoloBackend:
         import openvino as ov
         self._ov = ov
         xml_path = _ensure_openvino_export(model_path)
-        self.core = ov.Core()
-        self.core.set_property({"CACHE_DIR": os.path.join(os.path.dirname(xml_path), "ov_cache")})
+        from lada.utils.openvino_utils import get_core
+        self.core = get_core()  # shared with the OpenVINO restorer: one GPU context
         self.model = self.core.read_model(xml_path)
         self.device = device.upper()
         if self.device.split(".")[0] not in [d.split(".")[0] for d in self.core.available_devices]:
             raise RuntimeError(f"OpenVINO device {self.device} not available, found {self.core.available_devices}")
-        self.config = {"PERFORMANCE_HINT": "LATENCY"}
+        self.config = {"PERFORMANCE_HINT": "LATENCY", "CACHE_DIR": os.path.join(os.path.dirname(xml_path), "ov_cache")}
         if self.device.startswith("GPU"):
             self.config["INFERENCE_PRECISION_HINT"] = "f16" if fp16 else "f32"
         self.batch_size: int | None = None
@@ -80,9 +80,11 @@ class OpenVinoYoloBackend:
             # pad partial (last) batch instead of compiling another static shape
             x = np.concatenate([x, np.zeros((self.batch_size - n, *x.shape[1:]), dtype=x.dtype)])
         request = self._request(tuple(x.shape))
-        request.infer({0: np.ascontiguousarray(x)})
-        preds = torch.from_numpy(np.array(request.get_output_tensor(0).data[:n]))
-        protos = torch.from_numpy(np.array(request.get_output_tensor(1).data[:n]))
+        from lada.utils.openvino_utils import infer_lock
+        with infer_lock():
+            request.infer({0: np.ascontiguousarray(x)})
+            preds = torch.from_numpy(np.array(request.get_output_tensor(0).data[:n]))
+            protos = torch.from_numpy(np.array(request.get_output_tensor(1).data[:n]))
         return [(preds, protos), None]
 
 

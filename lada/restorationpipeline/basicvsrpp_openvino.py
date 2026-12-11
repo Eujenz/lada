@@ -200,9 +200,10 @@ class OpenVinoBasicvsrppRestorer:
         self.np_dtype = np.float16 if fp16 else np.float32
         self.dtype = torch.float16 if fp16 else torch.float32  # read by FrameRestorer for blending
         export_dir = ensure_export(model_path, config_path)
-        core = ov.Core()
-        core.set_property({"CACHE_DIR": os.path.join(export_dir, "ov_cache")})
-        config = {"INFERENCE_PRECISION_HINT": "f16" if fp16 else "f32", "PERFORMANCE_HINT": "LATENCY"}
+        from lada.utils.openvino_utils import get_core
+        core = get_core()  # shared with the OpenVINO YOLO backend: one GPU context
+        config = {"INFERENCE_PRECISION_HINT": "f16" if fp16 else "f32", "PERFORMANCE_HINT": "LATENCY",
+                  "CACHE_DIR": os.path.join(export_dir, "ov_cache")}
         self.req = {}
         for name in ("pre", "flow", "up") + tuple(f"prop{o}_{m}" for o in ("0", "1", "2", "c") for m in MODULES):
             model = core.read_model(os.path.join(export_dir, f"{name}.xml"))
@@ -223,9 +224,15 @@ class OpenVinoBasicvsrppRestorer:
         return other
 
     def _run(self, name, *inputs):
-        """Outputs are views into the request's buffers: valid until the next call of the same part."""
-        res = self.req[name].infer([np.ascontiguousarray(i) for i in inputs], share_inputs=True, share_outputs=True)
-        return list(res.values())
+        """Inputs and outputs are copied. Zero-copy (share_inputs/share_outputs=True) made the GPU plugin wrap a new
+        host pointer on nearly every call; on a 73 min video that ended in CL_OUT_OF_RESOURCES and a lost device
+        after ~100k frames (~25 min), not reproducible from a fresh process near the same spot. The copies are small."""
+        from lada.utils.openvino_utils import infer_lock
+        zero_copy = os.environ.get("LADA_OV_ZERO_COPY") == "1"
+        inputs = [np.ascontiguousarray(i) for i in inputs]
+        with infer_lock():
+            res = self.req[name].infer(inputs, share_inputs=zero_copy, share_outputs=zero_copy)
+            return list(res.values())
 
     def _batched(self, name, *arrays):
         """Runs a batched part over arrays of equal length, padding the last chunk."""
