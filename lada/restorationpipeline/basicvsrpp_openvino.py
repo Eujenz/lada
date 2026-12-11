@@ -13,6 +13,7 @@ The clip loop stays in Python, so any clip length works. Output matches the PyTo
 Separate graphs per step order instead of 0/1 flag multiplications: OpenVINO's GPU plugin (2026.4) computed wrong
 results for the flag variant when only the first-order frame existed (the CPU plugin was exact).
 """
+import copy
 import logging
 import os
 
@@ -213,6 +214,13 @@ class OpenVinoBasicvsrppRestorer:
                     ppp.output(i).tensor().set_element_type(ov.Type.f16)
                 model = ppp.build()
             self.req[name] = core.compile_model(model, ov_device, config).create_infer_request()
+
+    def clone(self) -> "OpenVinoBasicvsrppRestorer":
+        """Another restorer sharing the compiled models but with its own infer requests, for restoring clips
+        concurrently from another thread (the GPU executes both; one clip alone leaves it underused)."""
+        other = copy.copy(self)
+        other.req = {name: req.get_compiled_model().create_infer_request() for name, req in self.req.items()}
+        return other
 
     def _run(self, name, *inputs):
         """Outputs are views into the request's buffers: valid until the next call of the same part."""

@@ -23,6 +23,12 @@ from lada.models.yolo.yolo11_segmentation_model import Yolo11SegmentationModel
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=LOG_LEVEL)
 
+def _restoration_workers() -> int:
+    try:
+        return max(1, int(os.environ.get("LADA_RESTORATION_WORKERS", "2")))
+    except ValueError:
+        return 2
+
 def _queue_memory_bytes():
     try:
         return max(128, int(os.environ.get("LADA_QUEUE_MEMORY_MB", "512"))) * 1024 * 1024
@@ -61,7 +67,19 @@ class FrameRestorer:
         # The detector must be able to run up to max_clip_length frames ahead of the frame restorer, otherwise the
         # restorer would wait for a clip the detector can't finish -> keep a margin above that.
         # Frames that are part of a scene are referenced by the scene anyway, so this mostly adds memory on stretches without mosaics.
-        max_frames_in_frame_detection_queue = self.max_clip_length + 2 * get_detection_report_lag() + 16
+        # With only that margin the detector can finish just one clip ahead, so concurrent clip restoration workers
+        # starve (measured: clip queue never above 1). Allow up to ~3 clips of look-ahead within a memory budget
+        # (LADA_DETECTION_QUEUE_MB, default 2048): 1080p gets it (-13% time), 4K stays near the minimum
+        # (25 MB per frame; 4K is bound by paste-back/encoding anyway, measured no gain).
+        min_frames = self.max_clip_length + 2 * get_detection_report_lag() + 16
+        frame_bytes = self.video_meta_data.video_width * self.video_meta_data.video_height * 3
+        try:
+            budget = int(os.environ.get("LADA_DETECTION_QUEUE_MB", "2048")) * 1024 * 1024
+        except ValueError:
+            budget = 2048 * 1024 * 1024
+        max_frames_in_frame_detection_queue = max(min_frames, min(min_frames + 2 * self.max_clip_length, budget // frame_bytes))
+        if os.environ.get("LADA_DETECTION_QUEUE_FRAMES"):
+            max_frames_in_frame_detection_queue = max(min_frames, int(os.environ["LADA_DETECTION_QUEUE_FRAMES"]))
         self.frame_detection_queue = PipelineQueue(name="frame_detection_queue", maxsize=max_frames_in_frame_detection_queue)
 
         self.mosaic_detector = MosaicDetector(self.mosaic_detection_model, self.video_meta_data,
@@ -73,6 +91,7 @@ class FrameRestorer:
                                               error_handler=self._on_worker_thread_error)
 
         self.clip_restoration_thread: PipelineThread | None = None
+        self.clip_restoration_threads: list[PipelineThread] = []
         self.frame_restoration_thread: PipelineThread | None = None
         self.start_stop_lock: threading.Lock = threading.Lock()
         self.stop_requested = False
@@ -90,10 +109,23 @@ class FrameRestorer:
             self.stop_requested = False
 
             self.frame_restoration_thread = PipelineThread(name="frame restoration worker", target=self._frame_restoration_worker, error_handler=self._on_worker_thread_error)
-            self.clip_restoration_thread = PipelineThread(name="clip restoration worker", target=self._clip_restoration_worker, error_handler=self._on_worker_thread_error)
+            # Several clip restoration workers when the model supports concurrent inference (OpenVINO): one clip at a
+            # time leaves the iGPU underused (tiny 64x64 feature maps); 2 concurrent clips ~25% more throughput.
+            # Clips may then arrive out of order, which the frame restoration worker tolerates (it waits for all clips
+            # starting at the current frame). The last worker to see EOF forwards it.
+            models = [self.mosaic_restoration_model]
+            if hasattr(self.mosaic_restoration_model, "clone") and not self.mosaic_detection:
+                models += [self.mosaic_restoration_model.clone() for _ in range(_restoration_workers() - 1)]
+            self._clip_workers_running = len(models)
+            self._clip_workers_lock = threading.Lock()
+            self.clip_restoration_threads = [
+                PipelineThread(name="clip restoration worker" + (f" {i}" if i else ""), target=lambda m=model: self._clip_restoration_worker(m), error_handler=self._on_worker_thread_error)
+                for i, model in enumerate(models)]
+            self.clip_restoration_thread = self.clip_restoration_threads[0]
 
             self.mosaic_detector.start(start_ns=start_ns)
-            self.clip_restoration_thread.start()
+            for thread in self.clip_restoration_threads:
+                thread.start()
             self.frame_restoration_thread.start()
 
     def stop(self):
@@ -108,10 +140,11 @@ class FrameRestorer:
             threading_utils.put_queue_stop_marker(self.mosaic_clip_queue)
             # unblock producer
             threading_utils.empty_out_queue(self.restored_clip_queue)
-            # wait until thread stopped
-            if self.clip_restoration_thread:
-                self.clip_restoration_thread.join()
-                logger.debug("FrameRestorer: joined clip_restoration_thread")
+            # wait until threads stopped (each worker passes the stop marker on to its siblings)
+            for thread in self.clip_restoration_threads:
+                thread.join()
+                logger.debug(f"FrameRestorer: joined {thread.name}")
+            self.clip_restoration_threads = []
             self.clip_restoration_thread = None
 
             # unblock consumer
@@ -170,16 +203,17 @@ class FrameRestorer:
                 frame_feeder_queue/wait-time-put: {self.mosaic_detector.frame_feeder_queue.stats[f"{self.mosaic_detector.frame_feeder_queue.name}_wait_time_put"]:.0f}
                 frame_feeder_queue/max-qsize: {self.mosaic_detector.frame_feeder_queue.stats[f"{self.mosaic_detector.frame_feeder_queue.name}_max_size"]}/{self.mosaic_detector.frame_feeder_queue.maxsize}"""))
 
-    def _restore_clip_frames(self, images: list[ImageTensor]):
+    def _restore_clip_frames(self, images: list[ImageTensor], model=None):
+        model = model or self.mosaic_restoration_model
         if self.mosaic_restoration_model_name.startswith("deepmosaics"):
             from lada.restorationpipeline.deepmosaics_mosaic_restorer import DeepmosaicsMosaicRestorer
-            assert isinstance(self.mosaic_restoration_model, DeepmosaicsMosaicRestorer)
-            restored_clip_images = self.mosaic_restoration_model.restore(images)
+            assert isinstance(model, DeepmosaicsMosaicRestorer)
+            restored_clip_images = model.restore(images)
         elif self.mosaic_restoration_model_name.startswith("basicvsrpp"):
             from lada.restorationpipeline.basicvsrpp_mosaic_restorer import BasicvsrppMosaicRestorer
             from lada.restorationpipeline.basicvsrpp_openvino import OpenVinoBasicvsrppRestorer
-            assert isinstance(self.mosaic_restoration_model, (BasicvsrppMosaicRestorer, OpenVinoBasicvsrppRestorer))
-            restored_clip_images = self.mosaic_restoration_model.restore(images)
+            assert isinstance(model, (BasicvsrppMosaicRestorer, OpenVinoBasicvsrppRestorer))
+            restored_clip_images = model.restore(images)
         else:
             raise NotImplementedError()
         return restored_clip_images
@@ -253,7 +287,7 @@ class FrameRestorer:
 
             blend(blend_mask, clip_img, orig_clip_box)
 
-    def _restore_clip(self, clip: Clip):
+    def _restore_clip(self, clip: Clip, model=None):
         """
         Restores each contained from of the mosaic clip. If self.mosaic_detection is True will instead draw mosaic detection
         boundaries on each frame.
@@ -261,7 +295,7 @@ class FrameRestorer:
         if self.mosaic_detection:
             restored_clip_images = visualization_utils.draw_mosaic_detections(clip)
         else:
-            restored_clip_images = self._restore_clip_frames(clip.frames)
+            restored_clip_images = self._restore_clip_frames(clip.frames, model)
         assert len(restored_clip_images) == len(clip.frames)
 
         for i in range(len(restored_clip_images)):
@@ -287,22 +321,31 @@ class FrameRestorer:
         assert num_clips_starting_at_frame <= num_mosaic_detections
         return num_clips_starting_at_frame == num_mosaic_detections
 
-    def _clip_restoration_worker(self):
+    def _clip_restoration_worker(self, model=None):
         logger.debug("clip restoration worker: started")
         eof = False
         while not (eof or self.stop_requested):
             clip = self.mosaic_clip_queue.get()
             if self.stop_requested or clip is STOP_MARKER:
                 logger.debug("clip restoration worker: mosaic_clip_queue consumer unblocked")
+                if len(self.clip_restoration_threads) > 1:
+                    threading_utils.put_queue_stop_marker(self.mosaic_clip_queue)  # wake up sibling workers
                 break
             if clip is EOF_MARKER:
                 eof = True
-                self.restored_clip_queue.put(EOF_MARKER)
+                with self._clip_workers_lock:
+                    self._clip_workers_running -= 1
+                    last_worker = self._clip_workers_running == 0
+                if last_worker:
+                    # every other worker has already put its last clip
+                    self.restored_clip_queue.put(EOF_MARKER)
+                else:
+                    self.mosaic_clip_queue.put(EOF_MARKER)  # pass EOF on to a sibling worker
                 if self.stop_requested:
                     logger.debug("clip restoration worker: restored_clip_queue producer unblocked")
                     break
             else:
-                self._restore_clip(clip)
+                self._restore_clip(clip, model)
                 # Release MPS driver cached memory to prevent unbounded growth
                 if self.device.type == 'mps' and hasattr(torch.mps, 'empty_cache'):
                     torch.mps.empty_cache()
