@@ -57,8 +57,12 @@ class FrameRestorer:
         max_clips_in_restored_clips_queue = max(1, queue_memory_limit // (self.max_clip_length * 256 * 256 * 4)) # 4 = 3 color channels + mask
         self.restored_clip_queue = PipelineQueue(name="restored_clip_queue", maxsize=max_clips_in_restored_clips_queue)
 
-        # no queue size limit needed, elements are tiny
-        self.frame_detection_queue = PipelineQueue(name="frame_detection_queue")
+        # Elements carry the decoded frame (shared with the detector, so the video is decoded only once).
+        # The detector must be able to run up to max_clip_length frames ahead of the frame restorer, otherwise the
+        # restorer would wait for a clip the detector can't finish -> keep a margin above that.
+        # Frames that are part of a scene are referenced by the scene anyway, so this mostly adds memory on stretches without mosaics.
+        max_frames_in_frame_detection_queue = self.max_clip_length + 16
+        self.frame_detection_queue = PipelineQueue(name="frame_detection_queue", maxsize=max_frames_in_frame_detection_queue)
 
         self.mosaic_detector = MosaicDetector(self.mosaic_detection_model, self.video_meta_data,
                                               frame_detection_queue=self.frame_detection_queue,
@@ -208,10 +212,35 @@ class FrameRestorer:
             np.add(temp_buffer, frame_roi, out=temp_buffer)
             frame_roi[:] = temp_buffer.astype(np.uint8)
             
-        blend = _blend_cpu if is_cpu_input else _blend_gpu
+        def _blend_cpu_frame_on_device(blend_mask: torch.Tensor, clip_img: torch.Tensor, orig_clip_box: tuple[int, int, int, int]):
+            # Frame lives in CPU memory but the restored clip is on the accelerator: upload only the ROI, blend there,
+            # and copy the result back. Avoids two device->host copies plus float32 numpy math on the CPU per frame,
+            # which competes with the restoration thread for CPU time / the GIL.
+            t, l, b, r = orig_clip_box
+            frame_roi = frame[t:b + 1, l:r + 1, :]
+            roi_f = frame_roi.to(device=clip_img.device).float()
+            temp = clip_img.float()
+            temp.sub_(roi_f)
+            temp.mul_(blend_mask.unsqueeze(-1))
+            temp.add_(roi_f)
+            temp.round_().clamp_(0, 255)
+            frame_roi.copy_(temp.to(dtype=torch.uint8).cpu())
+
+        blend_on_device = is_cpu_input and self.device.type != 'cpu'
+        if blend_on_device:
+            blend = _blend_cpu_frame_on_device
+            target_dtype = torch.float32
+        else:
+            blend = _blend_cpu if is_cpu_input else _blend_gpu
 
         for buffered_clip in [c for c in restored_clips if c.frame_start == frame_num]:
             clip_img, clip_mask, orig_clip_box, orig_crop_shape, pad_after_resize = buffered_clip.pop()
+            if blend_on_device:
+                clip_img = clip_img.to(device=self.device)
+                clip_mask = clip_mask.to(device=self.device)
+                if clip_mask.ndim == 2:
+                    # cv2.resize drops the channel dim of single channel masks; the torch resize path expects HWC
+                    clip_mask = clip_mask.unsqueeze(-1)
             clip_img = image_utils.unpad_image(clip_img, pad_after_resize)
             clip_mask = image_utils.unpad_image(clip_mask, pad_after_resize)
             clip_img = image_utils.resize(clip_img, orig_crop_shape[:2])
@@ -246,6 +275,8 @@ class FrameRestorer:
                 torch.cuda.empty_cache()
             elif self.device.type == 'mps':
                 torch.mps.empty_cache()
+            elif self.device.type == 'xpu':
+                torch.xpu.empty_cache()
 
     def _clip_buffer_contains_all_cips_needed_for_current_restoration(self, current_frame_num, num_mosaic_detections, clip_buffer):
         num_clips_starting_at_frame = len([clip for clip in clip_buffer if clip.frame_start == current_frame_num])
@@ -280,22 +311,14 @@ class FrameRestorer:
         else:
             logger.debug("clip restoration worker: stopped by request")
 
-    def _read_next_frame(self, video_frames_generator, expected_frame_num) -> tuple[int, np.ndarray, int] | StopMarker | EofMarker:
-        try:
-            frame, frame_pts = next(video_frames_generator)
-        except StopIteration:
-            elem = self.frame_detection_queue.get()
-            if self.stop_requested or elem is STOP_MARKER:
-                logger.debug("frame restoration worker: frame_detection_queue consumer unblocked")
-                return STOP_MARKER
-            assert elem is EOF_MARKER, f"Illegal state: Expected to read EOF_MARKER from detection queue but received f{elem}"
-            return EOF_MARKER
+    def _read_next_frame(self, expected_frame_num) -> tuple[int, torch.Tensor, int] | StopMarker | EofMarker:
         elem = self.frame_detection_queue.get()
         if self.stop_requested or elem is STOP_MARKER:
             logger.debug("frame restoration worker: frame_detection_queue consumer unblocked")
             return STOP_MARKER
-        assert elem is not EOF_MARKER and elem is not STOP_MARKER, f"Illegal state: Expected to read detection result from detection queue but received {elem}"
-        detection_frame_num, num_mosaics_detected = elem
+        if elem is EOF_MARKER:
+            return EOF_MARKER
+        detection_frame_num, num_mosaics_detected, frame, frame_pts = elem
         assert detection_frame_num == expected_frame_num, f"frame detection queue out of sync: received {detection_frame_num} expected {expected_frame_num}"
         return num_mosaics_detected, frame, frame_pts
 
@@ -312,43 +335,38 @@ class FrameRestorer:
 
     def _frame_restoration_worker(self):
         logger.debug("frame restoration worker: started")
-        with video_utils.VideoReader(self.video_meta_data.video_file) as video_reader:
-            if self.start_ns > 0:
-                video_reader.seek(self.start_ns)
+        # frames come already decoded from the mosaic detector via frame_detection_queue
+        frame_num = self.start_frame
+        queue_marker = None
+        clip_buffer = []
 
-            video_frames_generator = video_reader.frames()
-
-            frame_num = self.start_frame
-            queue_marker = None
-            clip_buffer = []
-
-            while not (self.eof or self.stop_requested):
-                _frame_result = self._read_next_frame(video_frames_generator, frame_num)
-                if self.stop_requested or _frame_result is STOP_MARKER:
+        while not (self.eof or self.stop_requested):
+            _frame_result = self._read_next_frame(frame_num)
+            if self.stop_requested or _frame_result is STOP_MARKER:
+                break
+            if _frame_result is EOF_MARKER:
+                self.eof = True
+                self.frame_restoration_queue.put(EOF_MARKER)
+                break
+            num_mosaics_detected, frame, frame_pts = _frame_result
+            if num_mosaics_detected > 0:
+                while queue_marker is None and not self._clip_buffer_contains_all_cips_needed_for_current_restoration(frame_num, num_mosaics_detected, clip_buffer):
+                    queue_marker = self._read_next_clip(frame_num, clip_buffer)
+                if queue_marker is STOP_MARKER:
                     break
-                if _frame_result is EOF_MARKER:
-                    self.eof = True
-                    self.frame_restoration_queue.put(EOF_MARKER)
-                    break
-                num_mosaics_detected, frame, frame_pts = _frame_result
-                if num_mosaics_detected > 0:
-                    while queue_marker is None and not self._clip_buffer_contains_all_cips_needed_for_current_restoration(frame_num, num_mosaics_detected, clip_buffer):
-                        queue_marker = self._read_next_clip(frame_num, clip_buffer)
-                    if queue_marker is STOP_MARKER:
-                        break
 
-                    self._restore_frame(frame, frame_num, clip_buffer)
-                    self.frame_restoration_queue.put((frame, frame_pts))
-                    if self.stop_requested:
-                        logger.debug("frame restoration worker: frame_restoration_queue producer unblocked")
-                        break
-                    self._collect_garbage(clip_buffer)
-                else:
-                    self.frame_restoration_queue.put((frame, frame_pts))
-                    if self.stop_requested:
-                        logger.debug("frame restoration worker: frame_restoration_queue producer unblocked")
-                        break
-                frame_num += 1
+                self._restore_frame(frame, frame_num, clip_buffer)
+                self.frame_restoration_queue.put((frame, frame_pts))
+                if self.stop_requested:
+                    logger.debug("frame restoration worker: frame_restoration_queue producer unblocked")
+                    break
+                self._collect_garbage(clip_buffer)
+            else:
+                self.frame_restoration_queue.put((frame, frame_pts))
+                if self.stop_requested:
+                    logger.debug("frame restoration worker: frame_restoration_queue producer unblocked")
+                    break
+            frame_num += 1
         if self.eof:
             logger.debug("frame restoration worker: stopped itself, EOF")
         else:

@@ -234,9 +234,12 @@ class MosaicDetector:
         threading_utils.put_queue_stop_marker(self.inference_queue)
         # unblock producer
         threading_utils.empty_out_queue(self.mosaic_clip_queue)
+        # frame_detection_queue is size-limited (it carries decoded frames), so the detector could block on put() while stopping
+        frame_detection_queue_drainer = threading_utils.empty_out_queue_until_producer_is_done(self.frame_detection_queue, self.frame_detector_thread)
         if self.frame_detector_thread:
             self.frame_detector_thread.join()
             logger.debug("MosaicDetector: joined frame_detector_thread")
+        frame_detection_queue_drainer.join()
         self.frame_detector_thread = None
 
         # garbage collection
@@ -298,16 +301,18 @@ class MosaicDetector:
             video_frames_generator = video_reader.frames()
             frame_num = self.start_frame
             while not (eof or self.stop_requested):
+                frames = []
+                frames_pts = []
                 try:
-                    frames = []
                     for i in range(self.batch_size):
-                        frame, _ = next(video_frames_generator)
+                        frame, frame_pts = next(video_frames_generator)
                         frames.append(frame)
+                        frames_pts.append(frame_pts)
                 except StopIteration:
                     eof = True
                 if len(frames) > 0:
                     frames_batch = self.model.preprocess(frames)
-                    data = (frames_batch, frames, frame_num)
+                    data = (frames_batch, frames, frames_pts, frame_num)
                     self.frame_feeder_queue.put(data)
                     if self.stop_requested:
                         logger.debug("frame feeder worker: frame_feeder_queue producer unblocked")
@@ -338,11 +343,11 @@ class MosaicDetector:
                     logger.debug("inference worker: inference_queue producer unblocked")
                     break
                 break
-            frames_batch, frames, frame_num = frames_data
+            frames_batch, frames, frames_pts, frame_num = frames_data
 
             batch_prediction_results = self.model.inference_and_postprocess(frames_batch, frames)
 
-            self.inference_queue.put((batch_prediction_results, frames_batch, frame_num))
+            self.inference_queue.put((batch_prediction_results, frames_batch, frames, frames_pts, frame_num))
             if self.stop_requested:
                 logger.debug("inference worker: inference_queue producer unblocked")
                 break
@@ -373,13 +378,14 @@ class MosaicDetector:
                     logger.debug("frame detector worker: mosaic_clip_queue producer unblocked")
                     break
             else:
-                batch_prediction_results, preprocessed_frames, _frame_num = inference_data
+                batch_prediction_results, preprocessed_frames, frames, frames_pts, _frame_num = inference_data
                 assert frame_num == _frame_num, "frame detector worker out of sync with frame reader"
-                assert len(preprocessed_frames) == len(batch_prediction_results)
+                assert len(preprocessed_frames) == len(batch_prediction_results) == len(frames)
                 for i, results in enumerate(batch_prediction_results):
                     self._create_or_append_scenes_based_on_prediction_result(results, scenes, frame_num)
                     num_scenes_containing_frame = len([scene for scene in scenes if scene.frame_start <= frame_num <= scene.frame_end])
-                    self.frame_detection_queue.put((frame_num, num_scenes_containing_frame))
+                    # Hand the already decoded frame to the frame restorer so it doesn't need to decode the video a second time
+                    self.frame_detection_queue.put((frame_num, num_scenes_containing_frame, frames[i], frames_pts[i]))
                     if self.stop_requested:
                         logger.debug("frame detector worker: frame_detection_queue producer unblocked")
                         break
