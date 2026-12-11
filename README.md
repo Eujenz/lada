@@ -5,8 +5,17 @@
 </h1>
 
 > [!NOTE]
-> **Unofficial fork** with OpenVINO backends for Intel Arc GPUs plus pipeline, paste-back, encoding and quality fixes that apply to all devices: about 2.2x faster on an Arc B390 and stable on multi-hour videos.
-> See [docs/intel_arc_openvino.md](docs/intel_arc_openvino.md). Developed with AI assistance (Claude). The official project is at https://codeberg.org/ladaapp/lada.
+> **Community-maintained fork.** The official project lives at https://codeberg.org/ladaapp/lada, and its GitHub mirror
+> [ladaapp/lada](https://github.com/ladaapp/lada) has not been updated since February 2026. This fork keeps the GitHub
+> version going: it follows upstream (the `codeberg-main` branch mirrors Codeberg) and adds fixes and improvements on `main`.
+>
+> **What this fork adds:**
+> - OpenVINO backends for Intel Arc GPUs: about 2.2x faster on an Arc B390, and stable on multi-hour videos
+> - Pipeline, paste-back, encoding and quality fixes that apply to all devices (NVIDIA, Apple, CPU)
+>
+> Details, measurements and settings: [docs/intel_arc_openvino.md](docs/intel_arc_openvino.md).
+> Developed with AI assistance (Claude) and tested on real hardware.
+> If upstream becomes active again, fixes from here will be offered there. This fork is not affiliated with the original authors.
 
 *Lada* is a tool designed to recover pixelated adult videos (JAV). It helps restore the visual quality of such content, making it more enjoyable to watch.
 
