@@ -177,7 +177,8 @@ class FrameRestorer:
             restored_clip_images = self.mosaic_restoration_model.restore(images)
         elif self.mosaic_restoration_model_name.startswith("basicvsrpp"):
             from lada.restorationpipeline.basicvsrpp_mosaic_restorer import BasicvsrppMosaicRestorer
-            assert isinstance(self.mosaic_restoration_model, BasicvsrppMosaicRestorer)
+            from lada.restorationpipeline.basicvsrpp_openvino import OpenVinoBasicvsrppRestorer
+            assert isinstance(self.mosaic_restoration_model, (BasicvsrppMosaicRestorer, OpenVinoBasicvsrppRestorer))
             restored_clip_images = self.mosaic_restoration_model.restore(images)
         else:
             raise NotImplementedError()

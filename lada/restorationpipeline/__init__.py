@@ -1,4 +1,5 @@
 import logging
+import os
 
 import torch
 
@@ -25,8 +26,21 @@ def load_models(
     elif mosaic_restoration_model_name.startswith("basicvsrpp"):
         from lada.models.basicvsrpp.inference import load_model
         from lada.restorationpipeline.basicvsrpp_mosaic_restorer import BasicvsrppMosaicRestorer
-        _model = load_model(mosaic_restoration_config_path, mosaic_restoration_model_path, device, fp16)
-        mosaic_restoration_model = BasicvsrppMosaicRestorer(_model, device, fp16)
+        mosaic_restoration_model = None
+        # On Intel GPUs BasicVSR++ runs faster with OpenVINO (~1.4x, same output). LADA_RESTORATION_BACKEND=torch|openvino
+        # overrides, LADA_RESTORATION_OV_DEVICE selects the OpenVINO device.
+        backend = os.environ.get("LADA_RESTORATION_BACKEND", "").lower() or ("openvino" if torch.device(device).type == 'xpu' else "torch")
+        if backend == "openvino":
+            try:
+                from lada.restorationpipeline.basicvsrpp_openvino import OpenVinoBasicvsrppRestorer
+                mosaic_restoration_model = OpenVinoBasicvsrppRestorer(mosaic_restoration_model_path, mosaic_restoration_config_path, device,
+                                                                      os.environ.get("LADA_RESTORATION_OV_DEVICE", "GPU"), fp16)
+                logger.info("BasicVSR++ restoration backend: OpenVINO")
+            except Exception as e:
+                logger.warning(f"OpenVINO BasicVSR++ backend unavailable, using PyTorch instead: {type(e).__name__}: {e}")
+        if mosaic_restoration_model is None:
+            _model = load_model(mosaic_restoration_config_path, mosaic_restoration_model_path, device, fp16)
+            mosaic_restoration_model = BasicvsrppMosaicRestorer(_model, device, fp16)
         pad_mode = 'zero'
     else:
         raise NotImplementedError()

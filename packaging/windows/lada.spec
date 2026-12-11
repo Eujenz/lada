@@ -100,13 +100,13 @@ def get_openvino_components():
     return _openvino_components
 
 def get_openvino_model_datas(project_root):
-    # Ship the exported OpenVINO IR of the detection models so the frozen app doesn't need to export at runtime
+    # Ship the exported OpenVINO IR of the detection and restoration models (.ok = restoration export marker) so the frozen app doesn't need to export at runtime
     if BUILD_EXTRA != "intel":
         return []
     datas = []
     for xml in pathlib.Path(project_root, "model_weights").glob("*_openvino_model/*.xml"):
         for f in xml.parent.iterdir():
-            if f.is_file() and f.suffix in (".xml", ".bin", ".yaml"):
+            if f.is_file() and f.suffix in (".xml", ".bin", ".yaml", ".ok"):
                 datas.append((str(f), str(f.parent.relative_to(project_root))))
     print(f"-> [Intel] OpenVINO model files: {[d[0] for d in datas]}")
     return datas
