@@ -20,3 +20,4 @@ __pycache__/
 *.pyc
 *.mo
 *.ep
+*_openvino_model/
