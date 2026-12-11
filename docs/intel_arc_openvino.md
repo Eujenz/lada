@@ -14,17 +14,28 @@ tested and measured on real hardware. Every commit message explains what changed
 
 ## What changed
 
-| Area | Change |
-|---|---|
-| Restoration | BasicVSR++ runs with OpenVINO on the GPU. The network is exported in small static-shape parts, and the clip loop stays in Python. Falls back to PyTorch on any error. |
-| Detection | YOLO runs with OpenVINO on the GPU, with cheaper CPU mask post-processing. |
-| Stability | All OpenVINO models share one `ov.Core`, and inference is serialized by a process-wide lock. Without this, long videos (1 h+) crashed with `CL_OUT_OF_RESOURCES` / `DEVICE_LOST`. |
-| Paste-back | Separable box blur instead of a 2D convolution whose kernel grows with the mosaic size. |
-| Encoding | BGR is converted straight to NV12/I420 with OpenCV. |
-| Pipeline | Detection can run up to ~3 clips ahead (memory-budgeted queue). Decoded frames are passed through instead of decoding the video twice. |
-| Quality | Short detection gaps are filled. Consecutive clips overlap and cross-fade. Crop boxes are smoothed over time. |
-| Responsiveness | `LADA_CPU_THREADS` caps decode and torch CPU threads, so the rest of the system stays usable. |
-| Metadata | Clear errors for image-pipe files (e.g. broken HLS downloads) and for garbage frame counts from OpenCV. |
+Many changes are not Intel-specific: they run on every device (NVIDIA CUDA, Apple MPS, CPU).
+Only the Intel Arc B390 was measured, so gains on other hardware are expected but unverified.
+
+| Area | Change | Applies to |
+|---|---|---|
+| Quality | Short detection gaps are filled. Consecutive clips overlap and cross-fade. Crop boxes are smoothed over time. | All devices |
+| Paste-back | Separable box blur instead of a 2D convolution whose kernel grows with the mosaic size. | All devices |
+| Paste-back | When frames are on the CPU but the model is on a GPU, only the mosaic region is uploaded and blended on the GPU. | All GPUs (CUDA, XPU, MPS) |
+| Encoding | BGR is converted straight to NV12/I420 with OpenCV before encoding. | All devices, all `nv12`/`yuv420p` encoders |
+| Pipeline | Detection can run up to ~3 clips ahead (memory-budgeted queue). Decoded frames are passed through instead of decoding the video twice. | All devices |
+| Responsiveness | `LADA_CPU_THREADS` caps decode and torch CPU threads, so the rest of the system stays usable. | All devices (opt-in) |
+| Metadata | Clear errors for image-pipe files (e.g. broken HLS downloads) and for garbage frame counts from OpenCV. Fixed the name of the detector's `inference_queue`. | All devices |
+| Detection masks | Cheaper uint8 mask upscaling and thresholding with OpenCV when masks are on the CPU. | CPU device and the OpenVINO backend |
+| Packaging | `package_executable.ps1` ignores outdated MSVC runtimes on `PATH`. | All Windows builds |
+| Restoration | BasicVSR++ runs with OpenVINO on the GPU. The network is exported in small static-shape parts, and the clip loop stays in Python. Falls back to PyTorch on any error. | Intel GPUs (`xpu`, default) |
+| Detection | YOLO runs with OpenVINO on the GPU. | Intel GPUs (`xpu`, default) |
+| Stability | All OpenVINO models share one `ov.Core`, and inference is serialized by a process-wide lock. Without this, long videos (1 h+) crashed with `CL_OUT_OF_RESOURCES` / `DEVICE_LOST`. | OpenVINO backends |
+| PyTorch XPU | channels_last weights for BasicVSR++, `torch.xpu.empty_cache()`. | Intel GPUs with the PyTorch backend |
+| Packaging | Bundle OpenVINO and the exported models in the Windows build. | Windows `--extra=intel` builds |
+
+OpenVINO can also run on the CPU (`LADA_YOLO_BACKEND=openvino` + `LADA_YOLO_OV_DEVICE=CPU`,
+`LADA_RESTORATION_BACKEND=openvino` + `LADA_RESTORATION_OV_DEVICE=CPU`), which might help CPU-only users. This was not tested and is not the default.
 
 ## Results (Arc B390)
 

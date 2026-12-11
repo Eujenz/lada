@@ -5,7 +5,7 @@
 </h1>
 
 > [!NOTE]
-> **Unofficial fork** with OpenVINO backends and pipeline fixes for Intel Arc GPUs: about 2.2x faster on an Arc B390 and stable on multi-hour videos.
+> **Unofficial fork** with OpenVINO backends for Intel Arc GPUs plus pipeline, paste-back, encoding and quality fixes that apply to all devices: about 2.2x faster on an Arc B390 and stable on multi-hour videos.
 > See [docs/intel_arc_openvino.md](docs/intel_arc_openvino.md). Developed with AI assistance (Claude). The official project is at https://codeberg.org/ladaapp/lada.
 
 *Lada* is a tool designed to recover pixelated adult videos (JAV). It helps restore the visual quality of such content, making it more enjoyable to watch.
