@@ -35,3 +35,18 @@ def get_core():
 
 def infer_lock():
     return _NoLock() if os.environ.get("LADA_OV_PARALLEL_INFER") == "1" else _infer_lock
+
+
+def backend_for(torch_device_type: str, env_var: str) -> str:
+    """'openvino' or 'torch'. The env var overrides; by default OpenVINO is used on Intel GPUs (xpu) and on the CPU,
+    where it is much faster than PyTorch (BasicVSR++ ~20x: PyTorch's CPU deformable convolution is very slow)."""
+    return os.environ.get(env_var, "").lower() or ("openvino" if torch_device_type in ("xpu", "cpu") else "torch")
+
+
+def ov_device_for(torch_device_type: str, env_var: str) -> str:
+    """OpenVINO device matching the torch device (GPU for xpu, CPU otherwise); the env var overrides."""
+    return os.environ.get(env_var) or ("GPU" if torch_device_type == "xpu" else "CPU")
+
+
+def is_cpu_device(ov_device: str) -> bool:
+    return ov_device.upper().split(".")[0] == "CPU"

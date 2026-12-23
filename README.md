@@ -10,7 +10,7 @@
 > version going: it follows upstream (the `codeberg-main` branch mirrors Codeberg) and adds fixes and improvements on `main`.
 >
 > **What this fork adds:**
-> - OpenVINO backends for Intel Arc GPUs: about 2.2x faster on an Arc B390, and stable on multi-hour videos
+> - OpenVINO backends: about 20x faster on the CPU (`--device cpu`), about 2.2x faster on an Intel Arc B390 GPU, and stable on multi-hour videos
 > - Pipeline, paste-back, encoding and quality fixes that apply to all devices (NVIDIA, Apple, CPU)
 >
 > Details, measurements and settings: [docs/intel_arc_openvino.md](docs/intel_arc_openvino.md).

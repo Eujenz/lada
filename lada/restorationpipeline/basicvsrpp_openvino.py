@@ -195,15 +195,18 @@ class OpenVinoBasicvsrppRestorer:
                  mid_channels: int = 64):
         import openvino as ov
         from openvino.preprocess import PrePostProcessor
+        from lada.utils.openvino_utils import get_core, is_cpu_device
+        if is_cpu_device(ov_device):
+            fp16 = False  # the CPU plugin picks its own precision (bf16 where the CPU supports it); f16 I/O would only add conversions
         self.device = torch.device(device)
         self.c = mid_channels
         self.np_dtype = np.float16 if fp16 else np.float32
         self.dtype = torch.float16 if fp16 else torch.float32  # read by FrameRestorer for blending
         export_dir = ensure_export(model_path, config_path)
-        from lada.utils.openvino_utils import get_core
         core = get_core()  # shared with the OpenVINO YOLO backend: one GPU context
-        config = {"INFERENCE_PRECISION_HINT": "f16" if fp16 else "f32", "PERFORMANCE_HINT": "LATENCY",
-                  "CACHE_DIR": os.path.join(export_dir, "ov_cache")}
+        config = {"PERFORMANCE_HINT": "LATENCY", "CACHE_DIR": os.path.join(export_dir, "ov_cache")}
+        if not is_cpu_device(ov_device):
+            config["INFERENCE_PRECISION_HINT"] = "f16" if fp16 else "f32"
         self.req = {}
         for name in ("pre", "flow", "up") + tuple(f"prop{o}_{m}" for o in ("0", "1", "2", "c") for m in MODULES):
             model = core.read_model(os.path.join(export_dir, f"{name}.xml"))

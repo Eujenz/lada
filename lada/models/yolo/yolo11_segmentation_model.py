@@ -115,13 +115,13 @@ class Yolo11SegmentationModel:
         self.model.warmup(imgsz=(1, 3, *self.imgsz))
         self.dtype = torch.float16 if fp16 else torch.float32
 
-        # OpenVINO backend for Intel GPUs: default on xpu devices (falls back to PyTorch if unavailable).
+        # OpenVINO backend: default on Intel GPUs (xpu) and on the CPU (falls back to PyTorch if unavailable).
         # LADA_YOLO_BACKEND=torch|openvino overrides, LADA_YOLO_OV_DEVICE=GPU|NPU|CPU selects the OpenVINO device.
+        from lada.utils.openvino_utils import backend_for, ov_device_for
         self.ov_backend: OpenVinoYoloBackend | None = None
-        backend = os.environ.get("LADA_YOLO_BACKEND", "").lower() or ("openvino" if self.device.type == 'xpu' else "torch")
-        if backend == "openvino":
+        if backend_for(self.device.type, "LADA_YOLO_BACKEND") == "openvino":
             try:
-                self.ov_backend = OpenVinoYoloBackend(model_path, os.environ.get("LADA_YOLO_OV_DEVICE", "GPU"), fp16)
+                self.ov_backend = OpenVinoYoloBackend(model_path, ov_device_for(self.device.type, "LADA_YOLO_OV_DEVICE"), fp16)
             except Exception as e:
                 logger.warning(f"OpenVINO YOLO backend unavailable, using PyTorch instead: {type(e).__name__}: {e}")
                 self.ov_backend = None

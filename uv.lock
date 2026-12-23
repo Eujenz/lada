@@ -759,6 +759,7 @@ dependencies = [
 
 [package.optional-dependencies]
 cpu = [
+    { name = "openvino", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "torch", version = "2.9.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'darwin' and extra == 'extra-4-lada-cpu') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-intel') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-intel' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-intel' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-nvidia' and extra == 'extra-4-lada-nvidia-legacy')" },
     { name = "torch", version = "2.9.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform != 'darwin' and extra == 'extra-4-lada-cpu') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-intel') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-intel' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-intel' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-nvidia' and extra == 'extra-4-lada-nvidia-legacy')" },
     { name = "torchvision", version = "0.24.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform != 'win32' and extra == 'extra-4-lada-cpu') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-intel') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-intel' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-intel' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-nvidia' and extra == 'extra-4-lada-nvidia-legacy')" },
@@ -821,6 +822,7 @@ requires-dist = [
     { name = "mmengine", specifier = "==0.10.7" },
     { name = "numpy" },
     { name = "opencv-python", specifier = "==4.12.0.88" },
+    { name = "openvino", marker = "(sys_platform == 'linux' and extra == 'cpu') or (sys_platform == 'win32' and extra == 'cpu')", specifier = ">=2026.4" },
     { name = "openvino", marker = "(sys_platform == 'linux' and extra == 'intel') or (sys_platform == 'win32' and extra == 'intel')", specifier = ">=2026.4" },
     { name = "pycairo", marker = "extra == 'gui'" },
     { name = "pygobject", marker = "extra == 'gui'" },
@@ -1747,8 +1749,8 @@ name = "openvino"
 version = "2026.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy" },
-    { name = "openvino-telemetry" },
+    { name = "numpy", marker = "(sys_platform != 'darwin' and extra == 'extra-4-lada-cpu') or extra == 'extra-4-lada-intel' or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-nvidia' and extra == 'extra-4-lada-nvidia-legacy')" },
+    { name = "openvino-telemetry", marker = "(sys_platform != 'darwin' and extra == 'extra-4-lada-cpu') or extra == 'extra-4-lada-intel' or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia') or (extra == 'extra-4-lada-cpu' and extra == 'extra-4-lada-nvidia-legacy') or (extra == 'extra-4-lada-nvidia' and extra == 'extra-4-lada-nvidia-legacy')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1d/00/1fc3ef6abe635b5527ef2167441ea65cff3620d568b4fc619c947e1df6ef/openvino-2026.5.1-23908-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f3274e86f2c6d8ac4d8af999c466864e36e170e427c01decf88eca8bd56e7141", size = 34493493, upload-time = "2026-12-09T15:02:28.519Z" },

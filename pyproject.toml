@@ -55,7 +55,7 @@ version = { attr = "lada.VERSION" }
 nvidia-legacy = ["torch==2.8.0; sys_platform == 'linux' or sys_platform == 'win32'", "torchvision==0.23.0; sys_platform == 'linux' or sys_platform == 'win32'"]
 nvidia = ["torch==2.8.0; sys_platform == 'linux' or sys_platform == 'win32'", "torchvision==0.23.0; sys_platform == 'linux' or sys_platform == 'win32'"]
 intel = ["torch==2.9.1; sys_platform == 'linux' or sys_platform == 'win32'", "torchvision==0.24.1; sys_platform == 'linux' or sys_platform == 'win32'", "pytorch-triton-xpu ; sys_platform == 'win32' or sys_platform == 'linux'", "openvino>=2026.4 ; sys_platform == 'win32' or sys_platform == 'linux'"]
-cpu = ["torch==2.9.1", "torchvision==0.24.1"]
+cpu = ["torch==2.9.1", "torchvision==0.24.1", "openvino>=2026.4 ; sys_platform == 'win32' or sys_platform == 'linux'"]
 gui = ["pycairo", "PyGObject"]
 
 [dependency-groups]
