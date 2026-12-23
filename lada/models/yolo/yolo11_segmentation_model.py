@@ -112,7 +112,6 @@ class Yolo11SegmentationModel:
         )
         self.args.half = self.model.fp16
         self.model.eval()
-        self.model.warmup(imgsz=(1, 3, *self.imgsz))
         self.dtype = torch.float16 if fp16 else torch.float32
 
         # OpenVINO backend: default on Intel GPUs (xpu) and on the CPU (falls back to PyTorch if unavailable).
@@ -125,6 +124,9 @@ class Yolo11SegmentationModel:
             except Exception as e:
                 logger.warning(f"OpenVINO YOLO backend unavailable, using PyTorch instead: {type(e).__name__}: {e}")
                 self.ov_backend = None
+        if self.ov_backend is None:
+            # only the PyTorch path runs this model; with OpenVINO only its metadata (names) is used
+            self.model.warmup(imgsz=(1, 3, *self.imgsz))
 
     def _preprocess_cpu(self, imgs: list[ImageTensor]) -> torch.Tensor:
         im = np.stack([self.letterbox(image=x.numpy()) for x in imgs])
