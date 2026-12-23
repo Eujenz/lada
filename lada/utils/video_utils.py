@@ -497,7 +497,13 @@ class VideoWriter:
             self.pts_set.remove(pts_to_assign)
 
             frame_to_encode, frame_format = frame_to_encode
-            out_frame = av.VideoFrame.from_ndarray(frame_to_encode, format=frame_format)
+            height = self.video_stream.codec_context.height
+            if frame_format != 'rgb24' and height % 4 == 0:
+                # wraps the freshly converted YUV array instead of copying it (~1 ms per 1080p frame)
+                out_frame = av.VideoFrame.from_numpy_buffer(frame_to_encode, format=frame_format)
+            else:
+                # from_numpy_buffer infers a height 2 rows too small for YUV when the height is not a multiple of 4
+                out_frame = av.VideoFrame.from_ndarray(frame_to_encode, format=frame_format)
             out_frame.pts = pts_to_assign
             out_packet = self.video_stream.encode(out_frame)
             if out_packet:
