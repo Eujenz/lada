@@ -81,6 +81,11 @@ def convert_yolo_mask_tensor(yolo_mask: UltralyticsMasks, img_shape) -> torch.Te
     return mask_img
 
 def _to_mask_img_tensor(masks: torch.Tensor, class_val=0, pixel_val=255) -> torch.Tensor:
+    if masks.device.type == 'cpu' and pixel_val == 255 and masks.dtype in (torch.uint8, torch.bool):
+        # same result with OpenCV: a torch op this small wakes the whole intra-op thread pool, which made it ~20x
+        # slower while the other pipeline stages were busy
+        mask = np.ascontiguousarray(masks[0].numpy()).view(np.uint8)
+        return torch.from_numpy(cv2.compare(mask, class_val, cv2.CMP_NE))
     masks_tensor = torch.where(masks != class_val, pixel_val, 0).to(torch.uint8)
     return masks_tensor[0]
 
