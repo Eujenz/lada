@@ -23,6 +23,8 @@ Only the Intel Arc B390 was measured, so gains on other hardware are expected bu
 | Paste-back | Separable box blur instead of a 2D convolution whose kernel grows with the mosaic size. | All devices |
 | Paste-back | When frames are on the CPU but the model is on a GPU, only the mosaic region is uploaded and blended on the GPU. | All GPUs (CUDA, XPU, MPS) |
 | Encoding | BGR is converted straight to NV12/I420 with OpenCV before encoding. | All devices, all `nv12`/`yuv420p` encoders |
+| Encoding | QSV encoders no longer lose frames or abort on irregular timestamps: DTS come from the source timestamps instead of the nominal frame duration. | Intel QSV encoders |
+| Partial processing | `--only-mosaic-segments` restores only the parts with mosaics and copies the rest, `--skip-clean-videos` skips videos without mosaics. See [below](#partial-processing). | All devices (opt-in, H.264 videos) |
 | Pipeline | Detection can run up to ~3 clips ahead (memory-budgeted queue). Decoded frames are passed through instead of decoding the video twice. | All devices |
 | Responsiveness | `LADA_CPU_THREADS` caps decode and torch CPU threads, so the rest of the system stays usable. | All devices (opt-in) |
 | Metadata | Clear errors for image-pipe files (e.g. broken HLS downloads) and for garbage frame counts from OpenCV. Fixed the name of the detector's `inference_queue`. | All devices |
@@ -50,6 +52,31 @@ deformable convolution is very slow, while OpenVINO has an optimized one. `LADA_
 
 The "before" column is upstream Lada with PyTorch (`xpu` for the GPU rows, `cpu` for the CPU row).
 CPU output vs upstream: every frame within 49.8 dB PSNR (median 50.9 dB), i.e. visually identical.
+
+## Partial processing
+
+Both options are off by default and only available in the CLI.
+
+- `--skip-clean-videos` checks a frame every 0.4 s and skips videos with mosaics in less than 0.1% of the checked frames.
+  No output file is written for them. The exit code is 3 if the input is a single file.
+- `--only-mosaic-segments` does the same check, cuts the video at IDR frames, restores and re-encodes the groups of pictures
+  with mosaics (plus 0.5 s around them), and copies all other video packets and the audio unchanged.
+  Videos without any mosaics are skipped as well.
+
+The re-encoded parts have to be H.264 like the rest of the video:
+
+| Selected encoder | Encoder of the restored parts |
+|---|---|
+| `libx264`, `h264_qsv` | The same, with your options (without B-frames) |
+| Other Intel QSV encoders, e.g. the default `hevc_qsv` | `h264_qsv -preset veryslow -global_quality 20` |
+| Everything else (NVIDIA NVENC, Apple VideoToolbox, AMF, AV1, ...) | `libx264 -preset medium -crf 18`, on the CPU |
+
+The whole video is processed as usual if it is not 8-bit 4:2:0 H.264, has open GOPs or irregular packet timestamps, or if more than
+90% of it would have to be restored. Mosaics shorter than 0.4 s can be missed.
+
+A 10 min 1080p clip took 15.5 s instead of 115 s without mosaics, and 26.8 s instead of 118 s with mosaics in 1% of it (B390).
+The Intel GPU and CPU paths were tested. The `libx264` fallback was tested by selecting NVENC and VideoToolbox encoders on
+the B390, not on NVIDIA or Apple hardware.
 
 ## Installation
 

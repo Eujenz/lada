@@ -12,6 +12,7 @@
 > **What this fork adds:**
 > - OpenVINO backends: about 20x faster on the CPU (`--device cpu`), about 2.2x faster on an Intel Arc B390 GPU, and stable on multi-hour videos
 > - Pipeline, paste-back, encoding and quality fixes that apply to all devices (NVIDIA, Apple, CPU)
+> - `--only-mosaic-segments`: restore only the parts of a video that have mosaics and copy the rest unchanged (H.264, all devices)
 >
 > Details, measurements and settings: [docs/intel_arc_openvino.md](docs/intel_arc_openvino.md).
 > Developed with AI assistance (Claude) and tested on real hardware.

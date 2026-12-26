@@ -40,9 +40,11 @@ from lada.cli import utils
 from lada.utils import audio_utils, video_utils
 from lada.utils.os_utils import gpu_has_fp16_acceleration, get_default_torch_device
 from lada.restorationpipeline.frame_restorer import FrameRestorer
-from lada.restorationpipeline import load_models
+from lada.restorationpipeline import load_models, selective
 from lada.utils.threading_utils import STOP_MARKER, ErrorMarker
 from lada.utils.video_utils import get_video_meta_data, VideoWriter, get_default_preset_name
+
+EXIT_CODE_NO_MOSAICS = 3
 
 def setup_argparser() -> argparse.ArgumentParser:
     examples_header_text = _("Examples:")
@@ -107,11 +109,74 @@ def setup_argparser() -> argparse.ArgumentParser:
     group_detection.add_argument('--list-mosaic-detection-models', action='store_true', help=_("List available detection models found in model weights directory and exit (default location is './model_weights' if not overwritten by environment variable LADA_MODEL_WEIGHTS_DIR)"))
     group_detection.add_argument('--detect-face-mosaics', action=argparse.BooleanOptionalAction, default=False, help=_("Detect and ignore areas of pixelated faces. Can prevent restoration artifacts but may worsen detection of NSFW mosaics. Available for models v3 and newer. (default: %(default)s)"))
 
+    group_selective = parser.add_argument_group(_('Partial Processing'))
+    group_selective.add_argument('--skip-clean-videos', action=argparse.BooleanOptionalAction, default=False, help=_("Check a few frames per second first and don't process videos with (almost) no mosaics. No output file is written for them; exit code is 3 if the input is a single file. (default: %(default)s)"))
+    group_selective.add_argument('--only-mosaic-segments', action=argparse.BooleanOptionalAction, default=False, help=_("Restore only the parts of the video with mosaics and copy everything else unchanged. Videos without any mosaics are skipped. Mosaics shorter than 0.4 seconds can be missed. Only for H.264 videos, others are processed completely. The restored parts are encoded as H.264 too: with libx264 or Intel QSV if such an encoder is selected, otherwise with libx264. (default: %(default)s)"))
+
     return parser
 
+def _format_time(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+def scan_video_file(input_path: str, mosaic_detection_model) -> selective.ScanResult:
+    last_percent = -1
+    def progress(fraction):
+        nonlocal last_percent
+        percent = int(fraction * 100)
+        if percent != last_percent:
+            last_percent = percent
+            print(f"\rScanning for mosaics: {percent}%", end="", flush=True)
+    try:
+        scan = selective.scan_for_mosaics(input_path, mosaic_detection_model, progress)
+    finally:
+        print()
+    print(f"Mosaics in {scan.share * 100:.1f}% of the video ({len(scan.hits)} of {scan.checked} checked frames)")
+    ranges = scan.ranges()
+    if ranges:
+        print("Found at: " + ", ".join(_format_time(begin) for begin, _end in ranges[:10]) + (f" ... ({len(ranges)} places)" if len(ranges) > 10 else ""))
+    return scan
+
 def process_video_file(input_path: str, output_path: str, temp_dir_path: str, device: torch.device, mosaic_restoration_model, mosaic_detection_model,
-                       mosaic_restoration_model_name, preferred_pad_mode, max_clip_length, encoder: str, encoder_options: str, mp4_fast_start):
+                       mosaic_restoration_model_name, preferred_pad_mode, max_clip_length, encoder: str, encoder_options: str, mp4_fast_start,
+                       skip_clean_videos=False, only_mosaic_segments=False) -> bool:
+    """Returns False if the video was skipped because it has no mosaics."""
     video_metadata = get_video_meta_data(input_path)
+
+    if skip_clean_videos or only_mosaic_segments:
+        try:
+            unsupported = None
+            if only_mosaic_segments:
+                try:
+                    selective.check_supported(input_path, output_path)
+                except selective.SelectiveNotSupported as e:
+                    if not skip_clean_videos:
+                        raise
+                    unsupported = e
+            scan = scan_video_file(input_path, mosaic_detection_model)
+            # restoring a few segments is cheap, so a video with only a few mosaics is not skipped if that is possible
+            if not scan.hits or (skip_clean_videos and scan.is_clean and (unsupported or not only_mosaic_segments)):
+                print("Skipped: (almost) no mosaics found")
+                return False
+            if unsupported:
+                raise unsupported
+            if only_mosaic_segments:
+                index = selective.index_packets(input_path)
+                segments = selective.plan_segments(index, scan.hits)
+                share = sum(last - first for first, last in segments) / len(index.pts)
+                if share > selective.MAX_SELECTED_SHARE:
+                    raise selective.SelectiveNotSupported("mosaics almost everywhere")
+                segment_encoder, _options = selective.get_segment_encoder(encoder, encoder_options)
+                print(f"Restoring {len(segments)} segments ({share * 100:.1f}% of the video) with encoder {segment_encoder}, copying the rest unchanged")
+                pathlib.Path(output_path).parent.mkdir(exist_ok=True, parents=True)
+                selective.restore_mosaic_segments(
+                    input_path, output_path, temp_dir_path, segments, index,
+                    lambda path: FrameRestorer(device, path, max_clip_length, mosaic_restoration_model_name,
+                                               mosaic_detection_model, mosaic_restoration_model, preferred_pad_mode),
+                    utils.Progressbar, encoder, encoder_options)
+                return True
+        except selective.SelectiveNotSupported as e:
+            print(f"Processing the whole video: {e}")
 
     frame_restorer = FrameRestorer(device, input_path, max_clip_length, mosaic_restoration_model_name,
                  mosaic_detection_model, mosaic_restoration_model, preferred_pad_mode)
@@ -150,6 +215,7 @@ def process_video_file(input_path: str, output_path: str, temp_dir_path: str, de
     else:
         if os.path.exists(video_tmp_file_output_path):
             os.remove(video_tmp_file_output_path)
+    return True
 
 def main():
     argparser = setup_argparser()
@@ -253,16 +319,21 @@ def main():
 
     single_file_input = len(input_files) == 1
 
+    skipped = 0
     for input_path, output_path in zip(input_files, output_files):
         if not single_file_input:
             print(f"{os.path.basename(input_path)}:")
         try:
-            process_video_file(input_path=input_path, output_path=output_path, temp_dir_path=args.temporary_directory, device=device, mosaic_restoration_model=mosaic_restoration_model, mosaic_detection_model=mosaic_detection_model,
+            processed = process_video_file(input_path=input_path, output_path=output_path, temp_dir_path=args.temporary_directory, device=device, mosaic_restoration_model=mosaic_restoration_model, mosaic_detection_model=mosaic_detection_model,
                                mosaic_restoration_model_name=mosaic_restoration_model_name, preferred_pad_mode=preferred_pad_mode, max_clip_length=args.max_clip_length,
-                               encoder=encoder, encoder_options=encoder_options, mp4_fast_start=args.mp4_fast_start)
+                               encoder=encoder, encoder_options=encoder_options, mp4_fast_start=args.mp4_fast_start,
+                               skip_clean_videos=args.skip_clean_videos, only_mosaic_segments=args.only_mosaic_segments)
+            skipped += not processed
         except KeyboardInterrupt:
             print(_("Received Ctrl-C, stopping restoration."))
             break
+    if single_file_input and skipped:
+        sys.exit(EXIT_CODE_NO_MOSAICS)
 
 if __name__ == '__main__':
     main()
