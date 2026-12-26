@@ -512,6 +512,11 @@ class VideoWriter:
         self.frame_queue = deque()
         self.pts_set = set()
 
+        self.frames_encoded = 0
+        self.packets_written = 0
+        self.qsv_dts_queue = deque()
+        self.qsv_dts_ready = False
+
     def __enter__(self):
         return self
 
@@ -527,10 +532,28 @@ class VideoWriter:
 
             out_frame = _to_video_frame(*frame_to_encode, self.video_stream.codec_context.height)
             out_frame.pts = pts_to_assign
-            out_packet = self.video_stream.encode(out_frame)
-            if out_packet:
-                self.output_container.mux(out_packet)
+            if self.is_qsv_encoder:
+                self.qsv_dts_queue.append(pts_to_assign)
+            self.frames_encoded += 1
+            self._mux(self.video_stream.encode(out_frame))
 
+    def _mux(self, packets):
+        for packet in packets:
+            if self.is_qsv_encoder:
+                self._fix_qsv_dts(packet)
+            self.output_container.mux(packet)
+            self.packets_written += 1
+
+    def _fix_qsv_dts(self, packet):
+        # QSV calculates DTS as PTS minus a multiple of the nominal frame duration. Wherever the source has a larger gap
+        # between two frames (often before the last one) these go backwards and the muxer rejects the packet.
+        # Like libx264 we use the PTS of the frames instead, delayed by the encoder's number of reordered frames.
+        if not self.qsv_dts_ready:
+            self.qsv_dts_ready = True
+            offset = packet.pts - packet.dts
+            delay = round(offset * packet.time_base * self.video_stream.codec_context.framerate)
+            self.qsv_dts_queue.extendleft(packet.pts - offset * (i + 1) // delay for i in range(delay))
+        packet.dts = self.qsv_dts_queue.popleft()
 
     def write(self, frame, frame_pts=None, bgr2rgb=False):
         # We add the frame and its pts given by PyAV (FFmpeg) to a FIFO queue and a min heap, respectively.
@@ -557,16 +580,12 @@ class VideoWriter:
             self._process_buffer(flush_all=True)
         # Flush the encoder
         try:
-            out_packet = self.video_stream.encode(None)
-            if out_packet:
-                self.output_container.mux(out_packet)
-        except:
-            # TODO: For half of my test files flushing QSV encoders fail here with "Application provided invalid, non monotonically increasing dts to muxer in stream"
-            # This doesn't happen with libx264 or NVENC encoders. The restored file plays fine so let's ignore it for now.
-            if self.is_qsv_encoder:
-                logger.warning("Error on flushing QSV encoder. Ignoring...")
-            else:
+            self._mux(self.video_stream.encode(None))
+        except Exception:
+            if not self.is_qsv_encoder:
                 raise
+            # keep the finished part of the file
+            logger.exception(f"Error on flushing QSV encoder, the last {self.frames_encoded - self.packets_written} frames are missing")
         self.output_container.close()
 
 def is_video_file(file_path):
